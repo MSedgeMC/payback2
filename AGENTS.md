@@ -20,6 +20,7 @@ Port the original Payback 2 Android ARM64 engine to the declared macOS and brows
 - Preserve ABI details exactly: calling convention, register/stack state, memory layout, ownership, alignment, error behaviour, and thread semantics.
 - Do not assume that a host API is equivalent to Android merely because its name looks similar. Verify the guest's actual use and compare against the original runtime where possible.
 - Keep native and browser implementations aligned where they represent the same guest contract. Keep platform-specific adapters at the host boundary.
+- For browser work (opening pages, clicking/filling, screenshots, console/network inspection), use OpenCode's built-in (in-app) browser in preference to launching external Chrome/Chromium instances or driving the user's real desktop browser. Load the `browser` skill before the first browser tool call in a session. Fall back to the repo's headless harness (`tools/cover/launch.mjs`) only when a reproducible scripted measurement needs programmatic counters/timing, and say so in the report.
 - Avoid broad refactors during a focused compatibility fix. Do not overwrite or revert unrelated work.
 - Generated coverage reports and probe logs are evidence, not specifications. Reproduce measurements before relying on them.
 - Do not claim a feature is complete from a boot, mock, unit test, synthetic controller, emulated device, or static analysis alone when real runtime behaviour is required.
