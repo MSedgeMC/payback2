@@ -97,7 +97,11 @@ export const DEFAULT_INTERNAL_CALLS = Object.freeze({
 /** Oracle GOT holes are recovered by elf_loader.readElfBindings()
  *  (ORACLE_GOT_SLOTS in relocate.mjs); no duplicate table lives here. */
 
-const u64 = (v) => BigInt.asUintN(64, BigInt(v || 0));
+// Identity fast path: a bigint already in [0, 2^64) is its own u64 value
+// (BigInt(v || 0) even turned 0n into a fresh BigInt(0)); all other inputs
+// take the original conversion verbatim.
+const u64 = (v) => (typeof v === "bigint" && v >= 0n && v < 18446744073709551616n)
+  ? v : BigInt.asUintN(64, BigInt(v || 0));
 const num = (v) => Number(BigInt.asIntN(64, BigInt(v || 0)));
 const asView = (v) => {
   if (v instanceof Uint8Array) return v;
@@ -599,7 +603,7 @@ export async function createSceneRuntime(opts = {}) {
     memory = opts.sharedMemory || new WebAssembly.Memory({ initial: 6144, maximum: 6144 });
     threads = await threadsMod.createSceneThreads({
       module, memory, createEngine,
-      hostCall: (thread, ...regs) => hostForThread(thread, ...regs),
+      hostCall: (thread, addr, r0, r1, r2, r3, r4, r5, r6, r7) => hostForThread(thread, addr, r0, r1, r2, r3, r4, r5, r6, r7),
       stackBase: opts.stackBase ?? L.stackLow,
       stackSize: opts.stackSize ?? 0x00400000, // 4 MiB × 12 => 0x14000000..0x17000000
       tlsBase: opts.tlsBase ?? L.tlsBase,
@@ -1243,19 +1247,26 @@ export async function createSceneRuntime(opts = {}) {
   const finalize = (engine, addr, raw) => {
     if (isThenable(raw)) {
       return Promise.resolve(raw).then((v) => {
-        writeJniResult(engine, addr, u64(v));
-        return u64(v);
+        const n = u64(v);
+        writeJniResult(engine, addr, n);
+        return n;
       });
     }
-    writeJniResult(engine, addr, u64(raw));
-    return u64(raw);
+    const n = u64(raw);
+    writeJniResult(engine, addr, n);
+    return n;
   };
 
-  function dispatchCore(addr, regs, engine, thread) {
+  // Fixed register parameters (the guest host_call import is exactly
+  // addr+X0..X7) instead of a rest array + indexed reads per dispatch.
+  function dispatchCore(addr, engine, thread, r0, r1, r2, r3, r4, r5, r6, r7) {
     addr = Number(u64(addr));
     const name = adapter.lookup(addr) || jni.nameFor(addr) || "?";
     stats.pc = pcOf();
-    for (let i = 0; i < 8; i++) engine.reg_write_i64(i, regs[i] ?? 0n);
+    engine.reg_write_i64(0, r0 ?? 0n); engine.reg_write_i64(1, r1 ?? 0n);
+    engine.reg_write_i64(2, r2 ?? 0n); engine.reg_write_i64(3, r3 ?? 0n);
+    engine.reg_write_i64(4, r4 ?? 0n); engine.reg_write_i64(5, r5 ?? 0n);
+    engine.reg_write_i64(6, r6 ?? 0n); engine.reg_write_i64(7, r7 ?? 0n);
     recordCall(addr, name, stats.pc, engine);
 
     if (Object.prototype.hasOwnProperty.call(internalCalls, addr)) {
@@ -1271,7 +1282,7 @@ export async function createSceneRuntime(opts = {}) {
       currentExport = typeof target === "string" ? target : "translated-callback";
       let result;
       try {
-        result = fn(...[0, 1, 2, 3, 4, 5, 6, 7].map((i) => regs[i] ?? 0n));
+        result = fn(r0 ?? 0n, r1 ?? 0n, r2 ?? 0n, r3 ?? 0n, r4 ?? 0n, r5 ?? 0n, r6 ?? 0n, r7 ?? 0n);
       } catch (e) {
         recordError({ stage, name, message: e.message });
         throw e; // strict and browser paths both surface the real fault
@@ -1289,7 +1300,7 @@ export async function createSceneRuntime(opts = {}) {
                   (addr >= L.fakeVmBase && addr < L.fakeVmBase + 0x1000);
     let jniResult;
     try {
-      jniResult = isJni ? jni(addr, regs) : undefined;
+      jniResult = isJni ? jni(addr, [r0, r1, r2, r3, r4, r5, r6, r7]) : undefined;
     } catch (e) {
       recordError({ stage, name, addr, pc: pcOf(), caller: currentExport,
         callIndex: exportCallIndex, phase: "jni", message: e.message });
@@ -1303,17 +1314,17 @@ export async function createSceneRuntime(opts = {}) {
     return failGuest("no registered platform/JNI/asset shim", addr, name, engine);
   }
 
-  const dispatcher = (addr, ...regs) =>
-    finalize(adapter.engine, addr, dispatchCore(addr, regs, adapter.engine, null));
+  const dispatcher = (addr, r0, r1, r2, r3, r4, r5, r6, r7) =>
+    finalize(adapter.engine, addr, dispatchCore(addr, adapter.engine, null, r0, r1, r2, r3, r4, r5, r6, r7));
 
   // scene_threads was selected earlier for scene-ABI modules; legacy modules
   // keep the synchronous resolver.  One shared host resolver/trace context.
-  const hostForThread = (thread, addr, ...regs) => {
+  const hostForThread = (thread, addr, r0, r1, r2, r3, r4, r5, r6, r7) => {
     const engine = thread?.engine || adapter.engine;
     const previous = currentThread;
     currentThread = thread || null;
     try {
-      return finalize(engine, addr, dispatchCore(addr, regs, engine, thread));
+      return finalize(engine, addr, dispatchCore(addr, engine, thread, r0, r1, r2, r3, r4, r5, r6, r7));
     } finally {
       currentThread = previous;
     }

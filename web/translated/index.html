@@ -73,7 +73,7 @@
     var pending = null;
     try { pending = Number(sessionStorage.getItem("pb_pendingResScale")); } catch (e) {}
     if (q.get("resScale") != null && isFinite(Number(q.get("resScale")))) scale = Number(q.get("resScale"));
-    else if (q.get("governor") !== "0" && isFinite(pending) && pending >= 0.4 && pending <= 1) scale = pending;
+    else if (q.get("governor") === "1" && isFinite(pending) && pending >= 0.4 && pending <= 1) scale = pending;
     scale = Math.min(1, Math.max(0.4, scale));
     var w, h;
     if (scale >= 1) {

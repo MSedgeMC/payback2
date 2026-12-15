@@ -42,7 +42,43 @@ const URLS = {
 // also pin the runtime and asset manifest for the same build.
 const QUERY = new URLSearchParams(location.search);
 const NO_STEP = QUERY.get("noStep") === "1";
-const STEP_BUDGET = Number(QUERY.get("stepBudget") || 250000);
+// Step slice budget: ?stepBudget=N (positive finite) is an explicit FIXED
+// override and always wins (no adaptation, exactly as before). Without it,
+// frame() starts at STEP_BUDGET_DEFAULT and adaptively subdivides heavy
+// slices (see nextStepBudget). Total guest work is unchanged — only slice
+// sizes/yield points move, so presents can interleave during guest-heavy
+// phases (e.g. entry decode) instead of waiting out one giant slice.
+const STEP_BUDGET_DEFAULT = 250000;
+const _stepBudgetNum = Number(QUERY.get("stepBudget"));
+const STEP_BUDGET_EXPLICIT = QUERY.get("stepBudget") != null && Number.isFinite(_stepBudgetNum) && _stepBudgetNum > 0;
+const STEP_BUDGET = STEP_BUDGET_EXPLICIT ? _stepBudgetNum : STEP_BUDGET_DEFAULT;
+const STEP_BUDGET_MIN = 8000;
+// Cap recovery at the former fixed default: adaptation only ever
+// subdivides the old 250k slice, so a quiet phase cannot recreate a giant
+// first slice when heavy work resumes.
+const STEP_BUDGET_MAX = STEP_BUDGET_DEFAULT;
+const STEP_SLICE_SHRINK_MS = 10;
+const STEP_SLICE_GROW_MS = 4;
+const STEP_GROW_STREAK = 3;
+let stepFastStreak = 0;
+// Pure adaptation decision for one settled step() slice; returns the next
+// budget + updated fast streak. Forced (explicit ?stepBudget=) never adapts.
+// Slice >10ms: halve (floor STEP_BUDGET_MIN) — targets a ~8-12ms frame
+// envelope. Slice <4ms for STEP_GROW_STREAK consecutive slices: grow x1.5
+// (cap STEP_BUDGET_MAX). 4-10ms dead zone: unchanged, streak reset.
+function nextStepBudget(current, sliceMs, fastStreak, forced) {
+  if (forced || !Number.isFinite(sliceMs) || sliceMs < 0 || !Number.isFinite(current) || current <= 0)
+    return { budget: current, fastStreak: 0 };
+  if (sliceMs > STEP_SLICE_SHRINK_MS)
+    return { budget: Math.max(STEP_BUDGET_MIN, Math.floor(current / 2)), fastStreak: 0 };
+  if (sliceMs < STEP_SLICE_GROW_MS) {
+    const streak = (Number.isFinite(fastStreak) ? fastStreak : 0) + 1;
+    if (streak >= STEP_GROW_STREAK)
+      return { budget: Math.min(STEP_BUDGET_MAX, Math.ceil(current * 1.5)), fastStreak: 0 };
+    return { budget: current, fastStreak: streak };
+  }
+  return { budget: current, fastStreak: 0 };
+}
 // FPS A/B tunables (defaults = current behaviour; see
 // docs/verification/FPS_ROOT_CAUSE_AB.md). ?quantum=N overrides the guest
 // slice quantum (CFG blocks per yield); ?telemetry=off|sample16 reduces the
@@ -65,7 +101,12 @@ const PUMP_TIMER = QUERY.get("pumpTimer") === "1";
 // the governor itself needs it).
 // ?resScale=N (0.4..1) fixes the boot-time backing scale (applied in
 // index.html before the GL context exists; also the governor's ceiling).
-// ?governor=0 disables the governor (default on). No safe mid-session
+// ?governor=1 opts the resolution-stepping governor IN (explicit only).
+// Default — absent or ?governor=0 — is OFF: no CSS scale changes and no
+// pb_pendingResScale writes, ever (graphics must not be reduced as a load
+// fix; load is instead handled by adaptive step slicing in frame()). The
+// FPS meter stays default ON above and reports gov off honestly. No safe
+// mid-session
 // backing resize exists (onSurfaceChangedNative is boot-only; changing
 // canvas.width clears the drawing buffer under stale guest FBOs), so the
 // governor steps CSS size immediately (compositor relief only; guest render
@@ -76,7 +117,7 @@ const FPS_METER = QUERY.get("fps") !== "0";
 // audit, and true MSAA resolve at multi-thousand-pixel backings (e.g.
 // 3760x2116 on Retina) is a real per-frame GPU cost; ?aa=1 opts back in.
 const ANTIALIAS = QUERY.get("aa") === "1";
-const GOVERNOR_ON = QUERY.get("governor") !== "0";
+const GOVERNOR_ON = QUERY.get("governor") === "1"; // opt-in only; default OFF (see above)
 const _resScale = Number(QUERY.get("resScale"));
 const RES_SCALE_MANUAL = QUERY.get("resScale") != null && Number.isFinite(_resScale)
   ? Math.min(1, Math.max(0.4, _resScale)) : null;
@@ -317,6 +358,11 @@ const provenance = {
   fpsGovernor: GOVERNOR_ON ? { enabled: true, stepIndex: 0, cssScale: 1,
     bootScale: BOOT_SCALE, pendingBackingScale: BOOT_SCALE,
     badSince: null, goodSince: null } : { enabled: false },
+  // Live adaptive step-budget state (frame()): current slice budget in
+  // guest budget units, whether ?stepBudget=N forced it fixed, and the
+  // measured slice-duration stats (ms) that drive adaptation.
+  stepBudget: { current: STEP_BUDGET, explicit: STEP_BUDGET_EXPLICIT,
+    slices: 0, lastMs: null, minMs: null, maxMs: null },
   hqTextureSubstitutions: 0,
   hqTextureExtraBytes: 0,
   canvas: null,
@@ -683,6 +729,7 @@ async function start() {
   // a pending backing scale persisted for the next boot boundary, where
   // index.html applies it before the GL context/guest surface exist.
   function applyGovernorStep(now) {
+    if (!GOVERNOR_ON) return; // default OFF: resolution stepping is ?governor=1 opt-in only
     const scale = GOV_STEPS[govStepIdx];
     canvas.style.width = scale === 1 ? "" : `${scale * 100}%`;
     canvas.style.height = "auto";
@@ -1546,8 +1593,23 @@ async function start() {
     let healthy = true;
     try {
       if (typeof runtime.step === "function") {
-        await runtime.step({ budget: STEP_BUDGET });
+        // Adaptive slicing (unless ?stepBudget=N forced a fixed budget):
+        // time this slice, then nextStepBudget() subdivides heavy slices
+        // toward a ~8-12ms envelope so rAF/presents interleave during
+        // guest-heavy phases. Pump interaction unchanged: the
+        // step-quiescent pumpTimer gate already skips while stepping.
+        const sliceStartMs = performance.now();
+        await runtime.step({ budget: provenance.stepBudget.current });
+        const sliceMs = performance.now() - sliceStartMs;
         provenance.steps++;
+        const adapted = nextStepBudget(provenance.stepBudget.current, sliceMs, stepFastStreak, STEP_BUDGET_EXPLICIT);
+        stepFastStreak = adapted.fastStreak;
+        provenance.stepBudget.current = adapted.budget;
+        provenance.stepBudget.slices++;
+        const sliceMsRounded = Math.round(sliceMs * 1000) / 1000;
+        provenance.stepBudget.lastMs = sliceMsRounded;
+        provenance.stepBudget.minMs = provenance.stepBudget.minMs == null ? sliceMsRounded : Math.min(provenance.stepBudget.minMs, sliceMsRounded);
+        provenance.stepBudget.maxMs = provenance.stepBudget.maxMs == null ? sliceMsRounded : Math.max(provenance.stepBudget.maxMs, sliceMsRounded);
         healthy = checkRuntimeHealth(runtime.stats);
       }
       // Drive the guest buffer-queue completion callback so the engine's mixer

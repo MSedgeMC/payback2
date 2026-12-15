@@ -32,6 +32,13 @@ export function createEngine(instance, options = {}) {
   let mem = new Uint8Array(memory.buffer);
   const bits = new DataView(new ArrayBuffer(8));
   const shadow = new Map();
+  // Pre-resolved register globals: reg_read/write_i64 run on every host call,
+  // and the export object's shape is fixed at instantiation, so resolve the
+  // g and s bindings once instead of concatenating a key string per access
+  // and doing a property lookup. Null = export absent (same fallback the
+  // per-access lookup took: g read -> 0n, g write -> shadow, s -> shadow).
+  const gGlobals = Array.from({ length: 32 }, (_, i) => exports["g" + i] ?? null);
+  const sGlobals = Array.from({ length: 32 }, (_, i) => exports["s" + i] ?? null);
   const maxBytes = options.maxMemoryBytes ?? 0x40000000; // 1 GiB safety cap
 
   function refresh() {
@@ -72,13 +79,16 @@ export function createEngine(instance, options = {}) {
     },
     reg_read_i64(reg) {
       reg = Number(reg);
-      if (reg >= 0 && reg <= 31) return exports["g" + reg]?.value ?? 0n;
+      if (reg >= 0 && reg <= 31) {
+        const g = gGlobals[reg];
+        return g ? (g.value ?? 0n) : 0n;
+      }
       if (sceneFp && reg >= 64 && reg <= 127) {
         const lane = getFpBits((reg - 64) % 32);
         return reg < 96 ? BigInt.asUintN(32, lane) : lane;
       }
       if (reg >= 64 && reg <= 95) {
-        const g = exports["s" + (reg - 64)];
+        const g = sGlobals[reg - 64];
         if (!g) return shadow.get(reg) ?? 0n;
         bits.setFloat32(0, g.value, true);
         return BigInt(bits.getUint32(0, true));
@@ -89,13 +99,13 @@ export function createEngine(instance, options = {}) {
       reg = Number(reg);
       const v = BigInt.asIntN(64, BigInt(value));
       if (reg >= 0 && reg <= 31) {
-        const g = exports["g" + reg];
+        const g = gGlobals[reg];
         if (g) g.value = v;
         else shadow.set(reg, v);
       } else if (sceneFp && reg >= 64 && reg <= 127) {
         setFpBits((reg - 64) % 32, v, reg < 96 ? 32 : 64);
       } else if (reg >= 64 && reg <= 95) {
-        const g = exports["s" + (reg - 64)];
+        const g = sGlobals[reg - 64];
         if (g) {
           bits.setUint32(0, Number(BigInt.asUintN(32, v)), true);
           g.value = bits.getFloat32(0, true);
@@ -208,10 +218,32 @@ export function createHostAdapter(instance, symbolMap = {}, options = {}) {
     return true;
   }
 
+  // Positive-result cache for lookup(): the full resolution below builds up
+  // to eight candidate key strings and does eight map probes per host call.
+  // A cache hit by numeric address skips all of it. Only positives are
+  // cached, per adapter (per instance). Writes through the exposed
+  // adapter.symbolMap reference (scene_runtime assigns PLT/JNI/OpenSL
+  // targets into it after creation) clear the cache via this proxy, so a
+  // cached name can never go stale through that reference; aliasMap is an
+  // imported JSON module and is never mutated.
+  const lookupCache = new Map();
+  const symbolMapView = new Proxy(symbolMap, {
+    set(target, prop, value) { lookupCache.clear(); return Reflect.set(target, prop, value); },
+    deleteProperty(target, prop) { lookupCache.clear(); return Reflect.deleteProperty(target, prop); },
+    defineProperty(target, prop, desc) { lookupCache.clear(); return Reflect.defineProperty(target, prop, desc); },
+  });
+
   function lookup(addr) {
+    const num = typeof addr === "bigint"
+      ? (addr >= 0n && addr <= 9007199254740991n ? Number(addr) : null)
+      : (typeof addr === "number" && Number.isSafeInteger(addr) ? addr : null);
+    if (num !== null) {
+      const hit = lookupCache.get(num);
+      if (hit !== undefined) return hit;
+    }
     const key = BigInt(addr);
     const hex = key.toString(16);
-    return symbolMap["0x" + hex] ||
+    const result = symbolMap["0x" + hex] ||
            symbolMap[hex] ||
            symbolMap[key.toString()] ||
            symbolMap[String(addr)] ||
@@ -220,6 +252,11 @@ export function createHostAdapter(instance, symbolMap = {}, options = {}) {
            aliasMap[key.toString()] ||
            aliasMap[String(addr)] ||
            null;
+    if (num !== null && result) {
+      if (lookupCache.size >= 65536) lookupCache.clear();
+      lookupCache.set(num, result);
+    }
+    return result;
   }
 
   function setX0(v) {
@@ -252,7 +289,7 @@ export function createHostAdapter(instance, symbolMap = {}, options = {}) {
   host_call.handlers = handlers;
   host_call.registry = registry;
   host_call.lookup = lookup;
-  host_call.symbolMap = symbolMap;
+  host_call.symbolMap = symbolMapView;
   host_call.aliasMap = aliasMap;
   return host_call;
 }

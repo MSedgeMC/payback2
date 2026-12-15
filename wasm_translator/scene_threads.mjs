@@ -225,8 +225,21 @@ export async function createSceneThreads({
     if (!thread?.engine || !thread.stack) return;
     let sp;
     try { sp = I64(thread.engine.reg_read_i64(31)); } catch { return; }
+    // Fast path in Number: SP/base/end are guest addresses far below 2^53,
+    // where Number conversion is exact and `% 16` decides alignment exactly
+    // as `(sp & 15n)` does (2^64 wraps are multiples of 16). The BigInt form
+    // below is kept verbatim for out-of-range values and for the error.
+    const spNum = Number(sp);
+    const baseNum = Number(thread.stack.base);
+    const endNum = baseNum + Number(thread.stack.size);
+    if (Number.isSafeInteger(spNum) && Number.isSafeInteger(baseNum) && Number.isSafeInteger(endNum)) {
+      if (spNum >= baseNum && spNum <= endNum && spNum % 16 === 0) return;
+    } else {
+      const base0 = BigInt(thread.stack.base), end0 = base0 + BigInt(thread.stack.size);
+      if (sp >= base0 && sp <= end0 && (sp & 15n) === 0n) return;
+    }
     const base = BigInt(thread.stack.base), end = base + BigInt(thread.stack.size);
-    if (sp < base || sp > end || (sp & 15n) !== 0n) {
+    if (true) {
       stackStats.stackViolations++;
       throw new SceneStackOverflowError(
         "guest stack pointer violation at " + boundary + ": thread " + thread.id +
@@ -418,21 +431,29 @@ export async function createSceneThreads({
 
     // A Promise returned by a suspending import suspends the Wasm stack rather
     // than spinning JS; sync handlers stay on the fast path.
-    const hostImport = new WebAssembly.Suspending((addr, ...regs) => {
+    const hostImport = new WebAssembly.Suspending((addr, r0, r1, r2, r3, r4, r5, r6, r7) => {
       // Once disposed, never resume the guest.  Resolving with a value would
       // let a persistent game loop call host_call/yield again and spin.
       if (disposed) return new Promise(() => {});
       assertStackPointer(thread, "host_call");
       // Same ABI as host_adapter.mjs: X0..X7 are visible to shims through the
-      // exported globals, and X0 receives the result.
-      for (let i = 0; i < 8; i++) thread.engine?.reg_write_i64(i, regs[i] ?? 0n);
+      // exported globals, and X0 receives the result. Fixed parameters (the
+      // guest host_call import is exactly 9 i64s) avoid a rest-array
+      // allocation on every guest->host crossing.
+      const eng = thread.engine;
+      if (eng) {
+        eng.reg_write_i64(0, r0 ?? 0n); eng.reg_write_i64(1, r1 ?? 0n);
+        eng.reg_write_i64(2, r2 ?? 0n); eng.reg_write_i64(3, r3 ?? 0n);
+        eng.reg_write_i64(4, r4 ?? 0n); eng.reg_write_i64(5, r5 ?? 0n);
+        eng.reg_write_i64(6, r6 ?? 0n); eng.reg_write_i64(7, r7 ?? 0n);
+      }
       const finish = (v) => {
         const out = I64(v);
         thread.engine?.reg_write_i64(0, out);
         return out;
       };
       let r;
-      try { r = hostCall(thread, addr, ...regs); }
+      try { r = hostCall(thread, addr, r0, r1, r2, r3, r4, r5, r6, r7); }
       catch (e) {
         if (!isTeardown(e)) { thread.status = "error"; onError?.(e, thread, "host_call"); }
         throw e;
@@ -500,11 +521,22 @@ export async function createSceneThreads({
   /** Wasm calls reject fewer args than the export declares (ToBigInt(undefined)
    *  throws).  Pad from the *raw* export's .length (the promising wrapper keeps
    *  it) so both 0/9-param fixtures and the 8-param scene ABI accept one arg. */
+  // Pooled scratch for callArgs: every call site spreads the result straight
+  // into the guest call (`fn(...callArgs(...))`), which consumes the array
+  // synchronously before the guest runs, so no caller retains it and a
+  // nested callArgs during guest execution safely overwrites it afterwards.
+  const callArgsScratch = [];
   function callArgs(thread, nameOrAddress, args) {
     const name = typeof nameOrAddress === "string" ? nameOrAddress : "f_" + hex(nameOrAddress);
     const raw = thread.raw[name];
-    const out = args.map(I64);
-    if (typeof raw === "function") for (let i = out.length; i < raw.length; i++) out.push(0n);
+    const needed = typeof raw === "function" ? Math.max(args.length, raw.length) : args.length;
+    const out = callArgsScratch;
+    out.length = needed;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      out[i] = (typeof a === "bigint" && a >= -9223372036854775808n && a <= 9223372036854775807n) ? a : I64(a);
+    }
+    for (let i = args.length; i < needed; i++) out[i] = 0n;
     return out;
   }
 

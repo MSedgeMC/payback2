@@ -353,4 +353,71 @@ assert.equal(altDecision({ ...altDown(), type: "keyup" }, false, false), "passth
   "unpaired Alt keyup outside capture must forward as today");
 assert.equal(altDecision(altDown({ code: "KeyW" }), true, false), "passthrough",
   "non-Alt keys while captured are unaffected by the Alt gate");
+// Governor default OFF + adaptive step budget (user requirement: graphics
+// must not be reduced as a load fix). run_v2.mjs is a non-importable page
+// entry, so wiring is TOKEN-PINNED and the pure adaptation helper is
+// covered BEHAVIORALLY by extracting and executing its real source text
+// from run_v2 (constants + function, no reimplementation). frame() timing
+// wiring and live slice durations are parent-verified in the browser.
+for (const token of [
+  'const GOVERNOR_ON = QUERY.get("governor") === "1";',
+  'const FPS_METER = QUERY.get("fps") !== "0";',
+  "const STEP_BUDGET_DEFAULT = 250000;",
+  "const STEP_BUDGET_EXPLICIT =",
+  "const STEP_BUDGET_MIN = 8000;",
+  "const STEP_BUDGET_MAX = STEP_BUDGET_DEFAULT;",
+  "function nextStepBudget(current, sliceMs, fastStreak, forced)",
+  "stepBudget: { current: STEP_BUDGET, explicit: STEP_BUDGET_EXPLICIT,",
+  "await runtime.step({ budget: provenance.stepBudget.current });",
+  "nextStepBudget(provenance.stepBudget.current, sliceMs, stepFastStreak, STEP_BUDGET_EXPLICIT)",
+  "if (!GOVERNOR_ON) return;",
+  "governorStep: GOVERNOR_ON ? govStepIdx : null,",
+  'GOV_STEPS[govStepIdx] : "off"',
+]) {
+  assert.ok(runV2.includes(token), "run_v2 governor/adaptive wiring must contain: " + token);
+}
+assert.ok(!runV2.includes('const GOVERNOR_ON = QUERY.get("governor") !== "0";'),
+  "governor must not default on (old !== 0 semantics gone)");
+assert.ok(runV2.split('sessionStorage.setItem("pb_pendingResScale"').length - 1 === 1,
+  "exactly one pb_pendingResScale write site (inside applyGovernorStep)");
+assert.ok(runV2.indexOf("if (!GOVERNOR_ON) return;") <
+  runV2.indexOf('sessionStorage.setItem("pb_pendingResScale"'),
+  "applyGovernorStep must bail before any pending-scale write when governor is off");
+assert.ok(runV2.indexOf('if (GOVERNOR_ON && provenance.fpsGovernor)') >
+  runV2.indexOf("function onPresent(info)"),
+  "governor stepping must stay behind the GOVERNOR_ON gate in onPresent");
+// Behavioural: execute the real extracted helper + constants.
+const advStart = runV2.indexOf("const STEP_BUDGET_DEFAULT");
+const advEnd = runV2.indexOf("// FPS A/B tunables", advStart);
+assert.ok(advStart > 0 && advEnd > advStart, "adaptive constants/helper segment must exist in run_v2");
+// Stub QUERY (empty search: no explicit stepBudget) so the extracted
+// real constants block executes standalone; helper behaviour below passes
+// the forced flag explicitly.
+const adv = new Function('const QUERY = new URLSearchParams("");\n' + runV2.slice(advStart, advEnd) +
+  "\n;return { nextStepBudget, STEP_BUDGET_MIN, STEP_BUDGET_MAX, STEP_BUDGET_DEFAULT, STEP_GROW_STREAK };")();
+const nb = adv.nextStepBudget;
+assert.equal(adv.STEP_BUDGET_DEFAULT, 250000);
+assert.equal(adv.STEP_BUDGET_MIN, 8000);
+assert.equal(adv.STEP_BUDGET_MAX, 250000, "recovery cap = former fixed default, never above it");
+assert.equal(adv.STEP_GROW_STREAK, 3);
+// Heavy slice (>10ms) halves, floors at 8000, stays there.
+assert.deepEqual(nb(250000, 20, 0, false), { budget: 125000, fastStreak: 0 });
+let heavyBudget = 250000;
+for (let i = 0; i < 8; i++) heavyBudget = nb(heavyBudget, 25, 0, false).budget;
+assert.equal(heavyBudget, 8000, "repeated heavy slices floor at STEP_BUDGET_MIN");
+// Dead zone (4..10ms inclusive boundaries): unchanged, streak reset.
+assert.deepEqual(nb(125000, 7, 2, false), { budget: 125000, fastStreak: 0 });
+assert.deepEqual(nb(250000, 10, 0, false), { budget: 250000, fastStreak: 0 }, "exactly 10ms does not shrink");
+assert.deepEqual(nb(8000, 4, 2, false), { budget: 8000, fastStreak: 0 }, "exactly 4ms does not grow");
+// Fast slices (<4ms): grow x1.5 only on the 3rd consecutive fast slice.
+assert.deepEqual(nb(8000, 2, 0, false), { budget: 8000, fastStreak: 1 });
+assert.deepEqual(nb(8000, 2, 1, false), { budget: 8000, fastStreak: 2 });
+assert.deepEqual(nb(8000, 2, 2, false), { budget: 12000, fastStreak: 0 });
+// Growth capped at the former fixed default.
+assert.deepEqual(nb(250000, 1, 2, false), { budget: 250000, fastStreak: 0 });
+// Explicit ?stepBudget= forces a fixed budget: neither shrink nor grow.
+assert.deepEqual(nb(12345, 99, 0, true), { budget: 12345, fastStreak: 0 });
+assert.deepEqual(nb(12345, 1, 2, true), { budget: 12345, fastStreak: 0 });
+// Invalid slice durations leave the budget untouched.
+assert.deepEqual(nb(250000, NaN, 2, false), { budget: 250000, fastStreak: 0 });
 console.log("[input wiring] bridge, GOT shims, event routing, real blur/cancel, resize are connected");
