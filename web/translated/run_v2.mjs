@@ -910,6 +910,13 @@ async function start() {
   let lockGeneration = 0;
   let cleaningCapture = false;
   const escapeGate = createEscapeGate();
+  // Alt/Option release: browsers force-release pointer lock on Esc, but on
+  // Windows Alt / macOS Option is the deliberate capture exit here. Set when
+  // an Alt keydown released capture; its auto-repeats and paired keyup are
+  // swallowed (mirrors the Escape gate's owned-up pairing) so the guest
+  // never sees a half-consumed Alt press. Outside capture it stays false
+  // and Alt/Option behaves exactly as before.
+  let altReleaseHeld = false;
   function captureActive() {
     // Locked mode (original contract): captureRequested AND lock held.
     // Unlocked fallback: unlockedCapture alone (same desktopControls surface,
@@ -1030,6 +1037,27 @@ async function start() {
     if (ignoreRepeatedEscape(e)) {
       e.preventDefault();
       return;
+    }
+    if (e.code === "AltLeft" || e.code === "AltRight") {
+      if (e.type === "keydown") {
+        if (e.repeat && altReleaseHeld) { e.preventDefault(); return; }
+        altReleaseHeld = false; // fresh press: capture check below re-arms it only on release
+        // Plain Alt/Option while captured releases capture. On macOS the
+        // Option key reports code AltLeft/AltRight with altKey=true (it IS
+        // the modifier), so altKey is deliberately not consulted; only
+        // Ctrl/Meta combos stay ordinary shortcuts. Repeats never release:
+        // a press begun before capture must not instantly exit it.
+        if (!e.repeat && !e.ctrlKey && !e.metaKey && captureActive()) {
+          altReleaseHeld = true;
+          cleanupDesktop("alt-release");
+          e.preventDefault();
+          return;
+        }
+      } else if (e.type === "keyup" && altReleaseHeld) {
+        altReleaseHeld = false; // paired keyup of the releasing press: swallow
+        e.preventDefault();
+        return;
+      }
     }
     const modified = isModifiedKeyEvent(e);
     if (modified) {

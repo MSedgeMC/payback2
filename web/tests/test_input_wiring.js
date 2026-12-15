@@ -277,4 +277,80 @@ const mkControls = () => {
   ], "(d) right-held aim survives left release and keeps accumulating");
   controls.aimUp(37);
 }
+// Alt (Windows) / Option (macOS) capture release: plain AltLeft/AltRight
+// keydown while captured (locked OR unlockedCapture, both behind
+// captureActive()) exits via cleanupDesktop("alt-release") and is NOT
+// forwarded to the guest; outside capture Alt/Option is untouched. macOS
+// Option reports code AltLeft/AltRight with altKey=true, so the gate must
+// consult only ctrlKey/metaKey -- never altKey. run_v2.mjs is a non-importable
+// page entry, so the wiring is TOKEN-PINNED below and the decision logic is
+// covered BEHAVIORALLY by a simulator mirroring the pinned branch exactly
+// (same pattern as handlerMove above; live press/release is parent-verified
+// in the built-in browser).
+for (const token of [
+  "let altReleaseHeld = false;",
+  '(e.code === "AltLeft" || e.code === "AltRight")',
+  "if (e.repeat && altReleaseHeld)",
+  "!e.repeat && !e.ctrlKey && !e.metaKey && captureActive()",
+  "altReleaseHeld = true;",
+  'cleanupDesktop("alt-release")',
+  '} else if (e.type === "keyup" && altReleaseHeld) {',
+  "altReleaseHeld = false; // paired keyup of the releasing press: swallow",
+]) {
+  assert.ok(runV2.includes(token), "run_v2 Alt-release wiring must contain: " + token);
+}
+// Release takes precedence over forwarding: the Alt block (and its return)
+// sits before the modified-key shortcut path and before dispatchKey, so a
+// releasing Alt keydown can never reach the guest. Esc handling untouched.
+assert.ok(runV2.indexOf('cleanupDesktop("alt-release")') <
+  runV2.indexOf("const modified = isModifiedKeyEvent(e);"),
+  "Alt-release must precede the modified-key path in forwardKey");
+assert.ok(runV2.indexOf('cleanupDesktop("alt-release")') <
+  runV2.indexOf("runtime.dispatchKey(keyEvent(e))"),
+  "Alt-release must precede guest key forwarding in forwardKey");
+assert.ok(runV2.includes('cleanupDesktop("escape")'), "Esc release must be preserved alongside Alt");
+// Help text token-pinned: page must tell the user Alt/Option releases too.
+const indexHtml = fs.readFileSync(path.join(webDir, "translated", "index.html"), "utf8");
+assert.ok(indexHtml.includes("Alt (Windows) / Option (macOS) releases the mouse"),
+  "index.html help must mention Alt (Windows) / Option (macOS) mouse release");
+assert.ok(indexHtml.includes("Esc or Alt"), "index.html help must keep Esc as a release");
+
+// Behavioural simulator mirroring the pinned forwardKey Alt branch exactly:
+// returns "release" (cleanupDesktop, no forward), "swallow" (paired
+// repeat/keyup of a releasing press, no forward) or "passthrough" (today's
+// normal modified-key forwarding, no preventDefault added by the Alt block).
+const altDecision = (e, captured, held) => {
+  if (e.code === "AltLeft" || e.code === "AltRight") {
+    if (e.type === "keydown") {
+      if (e.repeat && held) return "swallow";
+      if (!e.repeat && !e.ctrlKey && !e.metaKey && captured) return "release";
+      return "passthrough";
+    } else if (e.type === "keyup" && held) return "swallow";
+  }
+  return "passthrough";
+};
+const altDown = (over = {}) => ({ code: "AltLeft", type: "keydown", repeat: false,
+  ctrlKey: false, metaKey: false, altKey: true, ...over }); // altKey=true: the Alt/Option key itself
+assert.equal(altDecision(altDown(), true, false), "release",
+  "plain AltLeft while captured must release (no forwarding)");
+assert.equal(altDecision(altDown({ code: "AltRight" }), true, false), "release",
+  "plain AltRight (macOS Option) while captured must release despite altKey=true");
+assert.equal(altDecision(altDown({ ctrlKey: true }), true, false), "passthrough",
+  "Ctrl+Alt while captured stays an ordinary shortcut");
+assert.equal(altDecision(altDown({ metaKey: true }), true, false), "passthrough",
+  "Meta+Alt while captured stays an ordinary shortcut");
+assert.equal(altDecision(altDown({ repeat: true }), true, true), "swallow",
+  "auto-repeat of the releasing press must do nothing");
+assert.equal(altDecision(altDown({ repeat: true }), true, false), "passthrough",
+  "repeat of a press begun before capture must not instantly release it");
+assert.equal(altDecision(altDown(), false, false), "passthrough",
+  "plain Alt outside capture must behave exactly as today");
+assert.equal(altDecision(altDown({ repeat: true }), false, false), "passthrough",
+  "Alt repeat outside capture must behave exactly as today");
+assert.equal(altDecision({ ...altDown(), type: "keyup" }, false, true), "swallow",
+  "paired keyup of the releasing press must be swallowed like the Escape gate");
+assert.equal(altDecision({ ...altDown(), type: "keyup" }, false, false), "passthrough",
+  "unpaired Alt keyup outside capture must forward as today");
+assert.equal(altDecision(altDown({ code: "KeyW" }), true, false), "passthrough",
+  "non-Alt keys while captured are unaffected by the Alt gate");
 console.log("[input wiring] bridge, GOT shims, event routing, real blur/cancel, resize are connected");
