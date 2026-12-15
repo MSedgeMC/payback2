@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { createDesktopControls, VIRTUAL_IDS } from "../translated/desktop_controls.mjs";
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = fs.readFileSync(path.join(webDir, "wasm_engine_worker.js"), "utf8");
@@ -95,4 +96,185 @@ for (const token of [
 }
 assert.ok(!runV2.includes("if (!modified && captureActive()) {\n      if (desktopControls.isKey(e.code))"),
   "WASD steering must not be gated on pointer-lock capture");
+
+// Unlocked mouse fallback: environments that REJECT pointer lock (live:
+// OpenCode built-in Chromium 158) must still get mouse aim/fire. Mode logic
+// lives in run_v2; desktop_controls stays mode-agnostic (same enable()
+// surface as locked mode). Token checks pin the run_v2 wiring; the
+// behavioural check below drives the real desktop_controls enable/aim/fire
+// surface enterUnlockedCapture() uses.
+for (const token of [
+  "let unlockedCapture = false;",
+  "(unlockedCapture || (captureRequested && document.pointerLockElement === canvas))",
+  "function enterUnlockedCapture(reason)",
+  "mouse aim unlocked fallback: pointer lock unavailable, using canvas mouse aim/fire",
+  "provenance.pointerLockUnavailable = true;",
+  "desktopControls.enable();",
+  "desktopControls.armFire();",
+  'if (generation === lockGeneration &&\n              !enterUnlockedCapture("lock-rejected"))',
+  'captureRequested && !enterUnlockedCapture("lock-error")',
+  "const escapeCapture = captureRequested || unlockedCapture;",
+  "unlockedCapture = false;", // cleanupDesktop + locked-success resets
+  "if (unlockedCapture) return;", // pointerlockchange/lock-error guards
+  "isActive: captureActive", // gamepad gate accepts unlocked capture too
+  'desktopButton.setAttribute("aria-pressed", String(on))',
+]) {
+  assert.ok(runV2.includes(token), "run_v2 unlocked fallback wiring must contain: " + token);
+}
+// Locked-mode contract preserved in the same captureActive(): a lock still
+// requires captureRequested AND pointerLockElement === canvas.
+assert.ok(runV2.includes("captureRequested && document.pointerLockElement === canvas"),
+  "locked capture must still require the held pointer lock");
+// Gate truth table mirroring the captureActive() clause pinned above:
+// locked -> active, unlocked capture -> active, neither -> inactive.
+const gate = ({ unlockedCapture: u, captureRequested: r, locked: l }) => !!(u || (r && l));
+assert.equal(gate({ unlockedCapture: false, captureRequested: true, locked: true }), true);
+assert.equal(gate({ unlockedCapture: true, captureRequested: false, locked: false }), true);
+assert.equal(gate({ unlockedCapture: false, captureRequested: true, locked: false }), false);
+assert.equal(gate({ unlockedCapture: false, captureRequested: false, locked: false }), false);
+
+// Behavioural: the exact surface enterUnlockedCapture() drives (enable +
+// armFire, as locked pointerlockchange does) yields aim/fire contacts with
+// unchanged dispatch arguments; a disabled surface yields nothing.
+{
+  const dispatched = [];
+  const controls = createDesktopControls({ dispatch: (p) => dispatched.push({ ...p }) });
+  assert.equal(controls.active, false);
+  controls.aimDown(1); controls.fireDown(1);
+  assert.deepEqual(dispatched, [], "disabled desktop controls must not emit aim/fire");
+  controls.enable(); // enterUnlockedCapture() / locked pointerlockchange path
+  controls.armFire();
+  assert.equal(controls.active, true);
+  controls.aimDown(2);
+  controls.onPresent(3); // flushes the aim initial staging frame
+  controls.aim(10, 5, 4);
+  controls.fireDown(5);
+  controls.aimUp(6);
+  controls.fireUp(7);
+  assert.deepEqual(
+    dispatched.map((p) => [p.type, p.pointerId, p.x, p.y]),
+    [
+      ["down", VIRTUAL_IDS.aim, 1734, 678],
+      ["move", VIRTUAL_IDS.aim, 1744, 683],
+      ["down", VIRTUAL_IDS.fire, 1702, 862],
+      ["up", VIRTUAL_IDS.aim, 1744, 683],
+      ["up", VIRTUAL_IDS.fire, 1702, 862],
+    ],
+    "enabled (unlocked) desktop controls must emit unchanged aim/fire payloads",
+  );
+  controls.disable(8, "button");
+  dispatched.length = 0;
+  controls.fireDown(9); controls.aimDown(9);
+  assert.deepEqual(dispatched, [], "cleanup (disable) must silence aim/fire again");
+}
+// Held-button mouse aim: holding left to fire while moving must aim instead
+// of shooting straight ahead ("blindly"), in locked and unlocked capture
+// alike (both share captureActive()/desktopControls). run_v2.mjs is a page
+// entry, not unit-importable, so its handler branches are token-pinned here
+// and the behavioural half below drives the REAL desktop_controls through
+// the identical branch shape (captureActive/nonzero-delta guards are pinned
+// by token; they gate entry to both branches unchanged).
+for (const token of [
+  "if (!captureActive() || (!e.movementX && !e.movementY)) return;",
+  "if (desktopControls.state.aimActive) desktopControls.aim(dx, dy, e.timeStamp);",
+  "else if (e.buttons & 3) desktopControls.aimAxis(dx, dy, e.timeStamp);",
+  "if (desktopControls.state.aimAxisEngaged) desktopControls.aimAxisEnd(e.timeStamp);",
+  "else if (e.button === 2) desktopControls.aimUp(e.timeStamp);",
+]) {
+  assert.ok(runV2.includes(token), "run_v2 held-button aim wiring must contain: " + token);
+}
+// Branch simulators mirroring the pinned run_v2 handlers exactly.
+const handlerMove = (controls, buttons, dx, dy, ts) => {
+  if (controls.state.aimActive) controls.aim(dx, dy, ts);
+  else if (buttons & 3) controls.aimAxis(dx, dy, ts);
+};
+const handlerLeftUp = (controls, ts) => {
+  controls.fireUp(ts);
+  if (controls.state.aimAxisEngaged) controls.aimAxisEnd(ts);
+};
+const aimSeq = (list) => list.map((p) => [p.type, p.pointerId, p.x, p.y]);
+const mkControls = () => {
+  const dispatched = [];
+  const controls = createDesktopControls({ dispatch: (p) => dispatched.push({ ...p }) });
+  controls.enable();
+  controls.armFire();
+  return { controls, dispatched };
+};
+
+// (a) Left held (firing) + move: aimAxis opens the aim contact itself and
+// subsequent held moves accumulate onto it, all on VIRTUAL_IDS.aim (so the
+// run_v2 latency seam records aim/aim-flush, never desktop-other).
+{
+  const { controls, dispatched } = mkControls();
+  controls.fireDown(1);
+  handlerMove(controls, 1, 60, 0, 2); // buttons=1 (left): opens aim via aimAxis
+  assert.equal(controls.state.aimActive, true);
+  assert.equal(controls.state.aimAxisEngaged, true);
+  controls.onPresent(3); // flushes the aim initial staging frame
+  handlerMove(controls, 1, 10, 5, 4); // aimActive branch: aim() accumulates
+  assert.deepEqual(aimSeq(dispatched), [
+    ["down", VIRTUAL_IDS.fire, 1702, 862],
+    ["down", VIRTUAL_IDS.aim, 1734, 678],
+    ["move", VIRTUAL_IDS.aim, 1794, 678], // onPresent flushes initial stage + first delta
+    ["move", VIRTUAL_IDS.aim, 1804, 683],
+  ], "(a) left-held move must open aim via aimAxis and accumulate moves");
+  // (d, axis half) Left release ends fire, then the axis-opened aim.
+  handlerLeftUp(controls, 5);
+  assert.deepEqual(aimSeq(dispatched.slice(4)), [
+    ["up", VIRTUAL_IDS.fire, 1702, 862],
+    ["up", VIRTUAL_IDS.aim, 1804, 683],
+  ], "(d) left release must end axis-opened aim after fireUp");
+  assert.equal(controls.state.aimActive, false);
+  assert.equal(controls.state.aimAxisEngaged, false);
+  controls.aimAxisEnd(6); // double-end: no-op, no throw, no dispatch
+  assert.equal(dispatched.length, 6, "aimAxisEnd when not engaged must emit nothing");
+}
+// (b) Right-hold aimDown + aim() still accumulates exactly as before.
+{
+  const { controls, dispatched } = mkControls();
+  controls.aimDown(10);
+  controls.onPresent(11);
+  handlerMove(controls, 2, 20, -5, 12); // buttons=2 (right), aimActive branch
+  handlerMove(controls, 2, 5, 0, 13);
+  assert.deepEqual(aimSeq(dispatched), [
+    ["down", VIRTUAL_IDS.aim, 1734, 678],
+    ["move", VIRTUAL_IDS.aim, 1754, 673],
+    ["move", VIRTUAL_IDS.aim, 1759, 673],
+  ], "(b) right-hold aimDown+aim must accumulate unchanged");
+  assert.equal(controls.state.aimAxisEngaged, false);
+  controls.aimUp(14);
+  assert.equal(controls.state.aimActive, false);
+}
+// (c) No-button move emits nothing and opens no aim contact (menu safety).
+{
+  const { controls, dispatched } = mkControls();
+  handlerMove(controls, 0, 80, 40, 20);
+  handlerMove(controls, 0, -30, 10, 21);
+  assert.deepEqual(dispatched, [], "(c) no-button move must emit nothing");
+  assert.equal(controls.state.aimActive, false);
+  assert.equal(controls.state.aimAxisEngaged, false);
+}
+// (d, right half) Left release while a right-hold aim is active must NOT end
+// that aim: aimAxisEngaged is false, so the handler never calls aimAxisEnd,
+// and even a stray aimAxisEnd() is a no-op for an aimDown-opened contact.
+{
+  const { controls, dispatched } = mkControls();
+  controls.aimDown(30);
+  controls.onPresent(31);
+  handlerMove(controls, 2, 20, 0, 32);
+  controls.fireDown(33);
+  handlerLeftUp(controls, 34);
+  assert.equal(controls.state.aimActive, true, "(d) left release must not kill right-held aim");
+  controls.aimAxisEnd(35); // stray call: aimDown contact is not axis-opened
+  assert.equal(controls.state.aimActive, true, "(d) aimAxisEnd must no-op on aimDown aim");
+  handlerMove(controls, 2, 5, 0, 36); // right still held: aim keeps accumulating
+  assert.deepEqual(aimSeq(dispatched), [
+    ["down", VIRTUAL_IDS.aim, 1734, 678],
+    ["move", VIRTUAL_IDS.aim, 1754, 678],
+    ["down", VIRTUAL_IDS.fire, 1702, 862],
+    ["up", VIRTUAL_IDS.fire, 1702, 862],
+    ["move", VIRTUAL_IDS.aim, 1759, 678],
+  ], "(d) right-held aim survives left release and keeps accumulating");
+  controls.aimUp(37);
+}
 console.log("[input wiring] bridge, GOT shims, event routing, real blur/cancel, resize are connected");

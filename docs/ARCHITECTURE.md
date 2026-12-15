@@ -48,11 +48,11 @@ The native path uses ANGLE over Metal. The browser path exposes the required GLE
 
 ### Assets and persistence
 
-Assets are served from the checked-in extracted asset set. The engine reads `Backup.sav` / `Payback.ini` at boot (`0x1eb340`) and persists 26,744-byte saves via `0x210b58` → `0x1da718` → `0xef7ec` into `localStorage` (`pbvfs:*`). Browser settings/customisation edits flush through `onSaveInstanceStateNative` (`0x31d0d8`) on `visibilitychange` (`hidden`) and best-effort `pagehide`. Read/write round-trip is verified in desktop Chrome and Node, while immediate unload without prior tab-hide, Android byte-for-byte comparison, and native `N2.4` remain open.
+Assets are served from the checked-in extracted asset set. The engine reads `Backup.sav` / `Payback.ini` at boot (`0x1eb340`) and persists 26,744-byte saves via `0x210b58` → `0x1da718` → `0xef7ec` into `localStorage` (`pbvfs:*`). Browser settings/customisation edits flush through `onSaveInstanceStateNative` (`0x31d0d8`) on `visibilitychange` (`hidden`) and best-effort `pagehide`. Read/write round-trip is verified in desktop Chrome and Node; native save round trip is `PASS (SCOPED)` (`N2.3`/`N2.4` — see [PLAN.md](../PLAN.md)), while immediate unload without prior tab-hide and Android byte-for-byte comparison are not yet closed.
 
 ### Audio
 
-The native path has an OpenSL-compatible queue feeding CoreAudio. The browser path models the engine's OpenSL queue and sends PCM through an AudioWorklet. The transport is measured end-to-end, but browser in-match music is currently silent; do not mark browser audio complete until actual in-match output is verified.
+The native path has an OpenSL-compatible queue feeding CoreAudio. The browser path models the engine's OpenSL queue and sends PCM through an AudioWorklet. Browser in-match music is `PASS (SCOPED)` (`W1.3`, incl. Wave-14 live continuity and Android 0.2 playlist volume — see [PLAN.md](../PLAN.md)); speaker audibility and iOS unlock remain open, so browser audio overall is not marked complete.
 
 ### Input
 

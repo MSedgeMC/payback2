@@ -221,6 +221,47 @@ def taken_condition(ins):
     return None
 
 
+def llsc_no_yield_blocks(insns, ordered):
+    """Block indices whose trailing JSPI yield must be suppressed (D1).
+
+    A yield at a block boundary suspends the instance; if that boundary lies
+    strictly between an LL (ldxr/ldaxr) and its matching SC (stxr/stlxr to the
+    same base register, next such store in program order), another instance
+    can interleave, and the forced status=0 store then clobbers its update.
+    A block is suppressed when its last instruction index is >= the LL index
+    and < the matching SC index; a block containing both (adjacent pair) ends
+    at or after the SC, so its yield is unaffected.  An unpaired LL suppresses
+    yields to the end of the function.
+    """
+    def _base_name(one):
+        for op in getattr(one, "operands", ()) or ():
+            if op.type == capstone.arm64.ARM64_OP_MEM and op.mem.base:
+                return one.reg_name(op.mem.base)
+        return None
+
+    block_ends = []
+    for b in range(len(ordered)):
+        nxt = ordered[b + 1] if b + 1 < len(ordered) else len(insns)
+        block_ends.append(nxt - 1)
+    no_yield = set()
+    for i, one in enumerate(insns):
+        if one.mnemonic not in ("ldxr", "ldaxr"):
+            continue
+        base = _base_name(one)
+        if base is None:
+            continue
+        limit = len(insns)
+        for j in range(i + 1, len(insns)):
+            cand = insns[j]
+            if cand.mnemonic in ("stxr", "stlxr") and _base_name(cand) == base:
+                limit = j
+                break
+        for b, end_idx in enumerate(block_ends):
+            if i <= end_idx < limit:
+                no_yield.add(b)
+    return no_yield
+
+
 def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
                    translated=None, internal_calls=False, dispatch_index=None,
                    trap_unsupported=False, scene_abi=False, yield_import=False,
@@ -296,6 +337,8 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
     block_of = {idx: n for n, idx in enumerate(ordered)}
     nblocks = len(ordered)
     exit_idx = nblocks  # pc value that exits the loop
+    # D1: block boundaries inside an open LL/SC window must not yield.
+    no_yield_blocks = llsc_no_yield_blocks(insns, ordered)
 
     def fallthrough(idx):
         nxt = idx + 1
@@ -495,8 +538,9 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
             nxt = (block_of.get(end_idx, exit_idx)
                    if end_idx not in disjoint_starts else exit_idx)
             out += T.i32const(nxt) + bytes([0x21, 9])
-        if yield_import:
-            # Safe cut point: every CFG block boundary.  The scheduler owns the
+        if yield_import and b not in no_yield_blocks:
+            # Safe cut point: every CFG block boundary except those inside an
+            # open LL/SC window (no_yield_blocks, D1).  The scheduler owns the
             # budget global; env.yield (import 1) may suspend via JSPI.
             out += (bytes([0x23]) + T.uLeb(G_SLICE_BUDGET) + bytes([0x41, 0x01, 0x6b, 0x24]) +
                     T.uLeb(G_SLICE_BUDGET))

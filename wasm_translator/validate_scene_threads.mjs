@@ -11,7 +11,8 @@
  */
 import { readFileSync } from "node:fs";
 import { createSceneThreads, createSceneThreadShims,
-  SceneThreadsCapacityError, SceneThreadsDisposedError } from "./scene_threads.mjs";
+  SceneThreadsCapacityError, SceneThreadsDisposedError,
+  SceneStackOverflowError } from "./scene_threads.mjs";
 import { createEngine } from "./host_adapter.mjs";
 import { createSceneLibc } from "./scene_libc.mjs";
 
@@ -48,7 +49,7 @@ function syntheticModule() {
     [...str("env"), ...str("host_call"), 0x00, ...U(0)],
     [...str("env"), ...str("yield"), 0x00, ...U(1)],
   ]);
-  const funcs = vec([[2], [2], [2], [3], [2], [2], [4], [2], [2], [5], [6], [5], [7], [8]]);
+  const funcs = vec([[2], [2], [2], [3], [2], [2], [4], [2], [2], [5], [6], [5], [7], [8], [2], [2]]);
   const g = (type, bytes) => [type, 0x01, ...bytes, 0x0b];
   const globals = vec([
     ...Array.from({ length: 32 }, () => g(i64, [0x42, ...S(0)])),
@@ -77,6 +78,8 @@ function syntheticModule() {
     [...str("get_fp_high_bits"), 0x00, ...U(13)],
     [...str("set_fp_high_bits"), 0x00, ...U(14)],
     [...str("f_6002"), 0x00, ...U(15)],    // qsort comparator: i32 [x0] - i32 [x1]
+    [...str("f_badsp"), 0x00, ...U(16)],       // g31=0 then host_call (L1 guard)
+    [...str("f_badsp_yield"), 0x00, ...U(17)], // g31=0 then yield (L1 guard)
     ...Array.from({ length: 32 }, (_, i) => [...str("g" + i), 0x03, ...U(i)]),
     ...Array.from({ length: 32 }, (_, i) => [...str("s" + i), 0x03, ...U(32 + i)]),
     [...str("slice_budget"), 0x03, ...U(64)],
@@ -111,6 +114,8 @@ function syntheticModule() {
     [...U(0), 0x20, 0, 0xa7, 0x28, 2, 0, 0xac,
       0x20, 1, 0xa7, 0x28, 2, 0, 0xac, 0x7d, 0x24, 0,
       0x42, ...S(0xdeadbeefn), 0x24, 10, 0x23, 0, 0x0b],            // 13 qsort comparator
+    [...U(0), 0x42, 0, 0x24, 31, ...callHost(0x7777)],              // 14 f_badsp
+    [...U(0), 0x42, 0, 0x24, 31, 0x10, ...U(1), 0x42, 0, 0x0b],     // 15 f_badsp_yield
   ].map((b) => [...U(b.length), ...b]));
   const bytes = new Uint8Array([
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
@@ -613,6 +618,74 @@ await reused.ready;
 check("released stack/TLS slots are reused", reused.engine && threads.freeSlots().stack === 0);
 for (const t of five) threads.releaseWorker(t);
 threads.releaseWorker(reused);
+
+// L1 stack-slot guard: an out-of-slot or misaligned g31 (SP) must be caught
+// at invoke / invokeNested / invokeNestedBatch / host_call / yield boundaries,
+// never silently spilling into the adjacent slot. Normal paths stay clean.
+{
+  const guard = threads.createWorker();
+  await guard.ready;
+  const gBase = guard.stack.base, gEnd = gBase + guard.stack.size;
+  const v0 = threads.stats.stackViolations;
+  check("stats exposes numeric stackViolations counter",
+    typeof v0 === "number" && threads.stackStats().stackViolations === v0,
+    "violations=" + v0);
+  guard.engine.reg_write_i64(0, 41n);
+  const okInvoke = await threads.invoke(guard, "f_test");
+  const okNested = await threads.invokeNested(guard, "f_args8", [3n, 4n]);
+  const okBatch = await threads.invokeNestedBatch(guard, "f_args8", "qsort",
+    async (call) => (await call(10n, 20n)) + (await call(1n)));
+  check("in-slot SP passes invoke/invokeNested/invokeNestedBatch cleanly",
+    okInvoke === 42n && okNested === 7n && okBatch === 31n &&
+    threads.stats.stackViolations === v0,
+    "invoke=" + okInvoke + " nested=" + okNested + " batch=" + okBatch +
+    " violations=" + threads.stats.stackViolations);
+  const callsBefore = calls.length;
+  guard.engine.reg_write_i64(31, gBase - 16n);
+  let underErr;
+  try { await threads.invoke(guard, "f_test"); } catch (e) { underErr = e; }
+  check("invoke rejects SP below slot before guest runs",
+    underErr instanceof SceneStackOverflowError && underErr instanceof RangeError &&
+    underErr.threadId === guard.id && underErr.sp === gBase - 16n &&
+    underErr.stackBase === gBase && underErr.stackEnd === gEnd &&
+    calls.length === callsBefore && threads.stats.stackViolations === v0 + 1,
+    (underErr && underErr.name) + ": " + (underErr && underErr.message));
+  guard.engine.reg_write_i64(31, gEnd + 16n);
+  let overErr;
+  try { await threads.invoke(guard, "f_yield"); } catch (e) { overErr = e; }
+  check("invoke rejects SP above slot",
+    overErr instanceof SceneStackOverflowError && overErr.sp === gEnd + 16n &&
+    threads.stats.stackViolations === v0 + 2,
+    (overErr && overErr.name) + ": " + (overErr && overErr.message));
+  guard.engine.reg_write_i64(31, guard.stack.top + 1n);
+  let misErr;
+  try { await threads.invokeNested(guard, "f_args8", [1n]); } catch (e) { misErr = e; }
+  check("invokeNested rejects misaligned in-slot SP",
+    misErr instanceof SceneStackOverflowError &&
+    threads.stats.stackViolations === v0 + 3,
+    (misErr && misErr.name) + ": " + (misErr && misErr.message));
+  guard.engine.reg_write_i64(31, guard.stack.top);
+  let hostErr;
+  try { await threads.invoke(guard, "f_badsp"); } catch (e) { hostErr = e; }
+  check("host_call boundary rejects in-guest SP underflow",
+    hostErr instanceof SceneStackOverflowError &&
+    threads.stats.stackViolations === v0 + 4,
+    (hostErr && hostErr.name) + ": " + (hostErr && hostErr.message));
+  guard.engine.reg_write_i64(31, guard.stack.top);
+  let yieldErr;
+  try { await threads.invoke(guard, "f_badsp_yield"); } catch (e) { yieldErr = e; }
+  check("yield boundary rejects in-guest SP underflow",
+    yieldErr instanceof SceneStackOverflowError &&
+    threads.stats.stackViolations === v0 + 5,
+    (yieldErr && yieldErr.name) + ": " + (yieldErr && yieldErr.message));
+  guard.engine.reg_write_i64(31, guard.stack.top);
+  guard.engine.reg_write_i64(0, 99n);
+  check("instance recovers after SP restored; no further violations",
+    (await threads.invoke(guard, "f_test")) === 100n &&
+    threads.stats.stackViolations === v0 + 5);
+  threads.releaseWorker(guard);
+}
+
 
 // Real generated scene-ABI module (compiler owner's artifact).  An explicitly
 // supplied artifact is a required check: invalid means FAIL, never SKIP.

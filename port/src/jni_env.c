@@ -319,6 +319,43 @@ static void pb_jni_note(const char *cls, const char *name, const char *sig, uint
     }
 }
 
+static uint64_t jni_va_int(uint64_t va, int index); /* defined below, after j_prim */
+static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t f);
+
+/* ---- music / playlist surface (parity with wasm_translator/jni_env_shim.mjs
+ * and wasm_translator/music_bridge.mjs) -------------------------------------
+ * The guest reaches PaybackActivity's music player through JNI:
+ *   ANDROID_startMusic(I)V / ANDROID_stopMusic()V          (CallVoidMethod*)
+ *   ANDROID_getPlaylistName(I)Ljava/lang/String;  (CallObjectMethod*)
+ *   ANDROID_getNumPlaylists()I                    (CallIntMethod*, j_prim)
+ *   ANDROID_getPlaylistId(I)J                     (CallLongMethod*)
+ *   ANDROID_getPlaylistsUpdated()Z                (CallBooleanMethod*, j_prim)
+ *   ANDROID_getReadPermissionProcessed()Z         (CallBooleanMethod*, j_prim)
+ *   HW_IsPlaylistPermissionGranted()Z             (CallBooleanMethod*, j_prim)
+ * measured at img+0xe6a9c (env vtable slot 62 = CallVoidMethodV) and in the
+ * libpayback2.so string table.  The host exposes exactly one playlist,
+ * "Payback music" (id 1), permission granted, updated exactly once (the Java
+ * getter clears its flag), so the guest OPTIONS -> Music selector lists it.
+ * Playback itself lives in music_macos.m (AVAudioPlayer). */
+static int g_playlists_updated_pending = 1;
+static void pb_music_playlist_log_once(void)
+{
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        pb_log("[music] host playlist synthesized: count=1 name=\"Payback music\" id=1 permission=granted\n");
+    }
+}
+static const char *pb_host_playlist_name(int idx) { return idx == 0 ? "Payback music" : ""; }
+static int64_t pb_host_playlist_id(int idx) { return idx == 0 ? 1 : 0; }
+static uint64_t pb_music_string(const char *s)
+{
+    uint64_t h = mint(K_STR, 0, 0, 0);
+    jref *r = deref(h);
+    if (r) r->str = strdup(s ? s : "");
+    return h;
+}
+
 static uint64_t j_CallObject(void *e, uint64_t obj, uint64_t id, uint64_t va)
 {
     jref *m = deref(id);
@@ -390,6 +427,145 @@ static uint64_t j_CallStaticObject(void *e, uint64_t cls, uint64_t id, uint64_t 
         return h;
     }
 }
+
+/* Music/playlist wrappers: intercept by method name, then delegate with the
+ * original arguments so every other Java method keeps its exact behaviour.
+ * The plain, V (va_list) and A (jvalue[]) variants differ only in how the
+ * first int argument is read, mirroring jni_env_shim.mjs. */
+static int pb_jni_is(const char *name, const char *want)
+{ return name && !strcmp(name, want); }
+
+static uint64_t j_call_object(void *e, uint64_t obj, uint64_t id, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        uint64_t h = pb_music_string(pb_host_playlist_name((int)(int32_t)a3));
+        pb_jni_note(m->cls, m->name, m->sig, h);
+        return h;
+    }
+    (void)a4; (void)a5;
+    return j_CallObject(e, obj, id, a3);
+}
+static uint64_t j_call_object_v(void *e, uint64_t obj, uint64_t id, uint64_t va, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        uint64_t h = pb_music_string(pb_host_playlist_name((int)(int32_t)jni_va_int(va, 0)));
+        pb_jni_note(m->cls, m->name, m->sig, h);
+        return h;
+    }
+    (void)a4; (void)a5;
+    return j_CallObject(e, obj, id, va);
+}
+static uint64_t j_call_object_a(void *e, uint64_t obj, uint64_t id, uint64_t args, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        int idx = args ? (int)*(const int32_t *)(uintptr_t)args : 0;
+        uint64_t h = pb_music_string(pb_host_playlist_name(idx));
+        pb_jni_note(m->cls, m->name, m->sig, h);
+        return h;
+    }
+    (void)a4; (void)a5;
+    return j_CallObject(e, obj, id, args);
+}
+static uint64_t j_call_static_object(void *e, uint64_t cls, uint64_t id, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        return pb_music_string(pb_host_playlist_name((int)(int32_t)a3));
+    }
+    (void)a4; (void)a5;
+    return j_CallStaticObject(e, cls, id, a3);
+}
+static uint64_t j_call_static_object_v(void *e, uint64_t cls, uint64_t id, uint64_t va, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        return pb_music_string(pb_host_playlist_name((int)(int32_t)jni_va_int(va, 0)));
+    }
+    (void)a4; (void)a5;
+    return j_CallStaticObject(e, cls, id, va);
+}
+static uint64_t j_call_static_object_a(void *e, uint64_t cls, uint64_t id, uint64_t args, uint64_t a4, uint64_t a5)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistName")) {
+        pb_music_playlist_log_once();
+        int idx = args ? (int)*(const int32_t *)(uintptr_t)args : 0;
+        return pb_music_string(pb_host_playlist_name(idx));
+    }
+    (void)a4; (void)a5;
+    return j_CallStaticObject(e, cls, id, args);
+}
+
+static int pb_music_dispatch_void(jref *m, int track)
+{
+    if (!m || m->kind != K_ID) return 0;
+    if (pb_jni_is(m->name, "ANDROID_startMusic")) { pb_music_start(track); return 1; }
+    if (pb_jni_is(m->name, "ANDROID_stopMusic")) { pb_music_stop(); return 1; }
+    return 0;
+}
+static uint64_t j_call_void(void *e, uint64_t obj, uint64_t id, uint64_t a3, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (pb_music_dispatch_void(m, (int)(int32_t)a3)) { pb_jni_note(m->cls, m->name, m->sig, 0); return 0; }
+    return j_prim(e, obj, id, a3, d, f);
+}
+static uint64_t j_call_void_v(void *e, uint64_t obj, uint64_t id, uint64_t va, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (pb_music_dispatch_void(m, (int)(int32_t)jni_va_int(va, 0))) { pb_jni_note(m->cls, m->name, m->sig, 0); return 0; }
+    return j_prim(e, obj, id, va, d, f);
+}
+static uint64_t j_call_void_a(void *e, uint64_t obj, uint64_t id, uint64_t args, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    int track = args ? (int)*(const int32_t *)(uintptr_t)args : 0;
+    if (pb_music_dispatch_void(m, track)) { pb_jni_note(m->cls, m->name, m->sig, 0); return 0; }
+    return j_prim(e, obj, id, args, d, f);
+}
+
+static uint64_t j_call_long(void *e, uint64_t obj, uint64_t id, uint64_t a3, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistId")) {
+        pb_music_playlist_log_once();
+        uint64_t v = (uint64_t)pb_host_playlist_id((int)(int32_t)a3);
+        pb_jni_note(m->cls, m->name, m->sig, v);
+        return v;
+    }
+    return j_prim(e, obj, id, a3, d, f);
+}
+static uint64_t j_call_long_v(void *e, uint64_t obj, uint64_t id, uint64_t va, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistId")) {
+        pb_music_playlist_log_once();
+        uint64_t v = (uint64_t)pb_host_playlist_id((int)(int32_t)jni_va_int(va, 0));
+        pb_jni_note(m->cls, m->name, m->sig, v);
+        return v;
+    }
+    return j_prim(e, obj, id, va, d, f);
+}
+static uint64_t j_call_long_a(void *e, uint64_t obj, uint64_t id, uint64_t args, uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && pb_jni_is(m->name, "ANDROID_getPlaylistId")) {
+        pb_music_playlist_log_once();
+        int idx = args ? (int)*(const int32_t *)(uintptr_t)args : 0;
+        uint64_t v = (uint64_t)pb_host_playlist_id(idx);
+        pb_jni_note(m->cls, m->name, m->sig, v);
+        return v;
+    }
+    return j_prim(e, obj, id, args, d, f);
+}
+
 /* ---- fake intro video ------------------------------------------------ *
  * JNI_OnLoad resolves PaybackActivity.PlayIntro()V and
  * PaybackActivity.ANDROID_isIntroPlaying()Z.  On device the Java layer starts
@@ -595,6 +771,27 @@ static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
              * level down and back up forever.  Report -1: no invite. */
             pb_jni_note(m->cls, m->name, m->sig, (uint64_t)(int64_t)-1);
             return (uint64_t)(int64_t)-1;
+        } else if (!strcmp(m->name, "ANDROID_getNumPlaylists")) {
+            pb_music_playlist_log_once();
+            pb_jni_note(m->cls, m->name, m->sig, 1);
+            return 1;
+        } else if (!strcmp(m->name, "HW_IsPlaylistPermissionGranted") ||
+                   !strcmp(m->name, "ANDROID_getReadPermissionProcessed")) {
+            /* The host playlist needs no Android media permission, and the
+             * permission is already processed: report granted (1).  Denied
+             * (0) would zero settings+0x1c0 in the OPTIONS Music row
+             * (0x1c33ac -> 0x1c378c), hiding "Payback music".  Mirrors
+             * jni_env_shim.mjs boolMethod / CallBooleanMethodV. */
+            pb_music_playlist_log_once();
+            pb_jni_note(m->cls, m->name, m->sig, 1);
+            return 1;
+        } else if (!strcmp(m->name, "ANDROID_getPlaylistsUpdated")) {
+            /* Java clears its flag when read: exactly one rebuild, then 0. */
+            pb_music_playlist_log_once();
+            int v = g_playlists_updated_pending;
+            g_playlists_updated_pending = 0;
+            pb_jni_note(m->cls, m->name, m->sig, (uint64_t)v);
+            return (uint64_t)v;
         } else if (!strcmp(m->name, "HW_GetTellAFriendSentType")) {
             /* Java: `int i = shareSentType; ... shareSentType = 3; return i;`
              * -- 3 means "not sent" (shareSentType is initialised to 3).
@@ -829,9 +1026,9 @@ void pb_jni_init(void)
     env_table[SLOT_GetMethodID] = (void *)j_GetMethodID;
 
     /* Call<Type>Method(V/A) — object-returning mint, primitives zero */
-    env_table[SLOT_CallObjectMethod] = (void *)j_CallObject;
-    env_table[SLOT_CallObjectMethodV] = (void *)j_CallObject;
-    env_table[SLOT_CallObjectMethodA] = (void *)j_CallObject;
+    env_table[SLOT_CallObjectMethod] = (void *)j_call_object;
+    env_table[SLOT_CallObjectMethodV] = (void *)j_call_object_v;
+    env_table[SLOT_CallObjectMethodA] = (void *)j_call_object_a;
     env_table[SLOT_CallBooleanMethod] = (void *)j_prim;
     env_table[SLOT_CallBooleanMethodV] = (void *)j_prim;
     env_table[SLOT_CallBooleanMethodA] = (void *)j_prim;
@@ -847,27 +1044,34 @@ void pb_jni_init(void)
     env_table[SLOT_CallIntMethod] = (void *)j_prim;
     env_table[SLOT_CallIntMethodV] = (void *)j_call_int_v;
     env_table[SLOT_CallIntMethodA] = (void *)j_prim;
-    env_table[SLOT_CallLongMethod] = (void *)j_prim;
-    env_table[SLOT_CallLongMethodV] = (void *)j_prim;
-    env_table[SLOT_CallLongMethodA] = (void *)j_prim;
+    env_table[SLOT_CallLongMethod] = (void *)j_call_long;
+    env_table[SLOT_CallLongMethodV] = (void *)j_call_long_v;
+    env_table[SLOT_CallLongMethodA] = (void *)j_call_long_a;
     env_table[SLOT_CallFloatMethod] = (void *)j_float_call;
     env_table[SLOT_CallFloatMethodV] = (void *)j_float_call_v;
     env_table[SLOT_CallFloatMethodA] = (void *)j_float_call_v;
     env_table[SLOT_CallDoubleMethod] = (void *)j_prim;
     env_table[SLOT_CallDoubleMethodV] = (void *)j_prim;
     env_table[SLOT_CallDoubleMethodA] = (void *)j_prim;
-    env_table[SLOT_CallVoidMethod] = (void *)j_prim;
-    env_table[SLOT_CallVoidMethodV] = (void *)j_prim;
-    env_table[SLOT_CallVoidMethodA] = (void *)j_prim;
+    env_table[SLOT_CallVoidMethod] = (void *)j_call_void;
+    env_table[SLOT_CallVoidMethodV] = (void *)j_call_void_v;
+    env_table[SLOT_CallVoidMethodA] = (void *)j_call_void_a;
 
-    env_table[SLOT_CallNonvirtualObjectMethod] = (void *)j_CallObject;
-    env_table[SLOT_CallNonvirtualObjectMethodV] = (void *)j_CallObject;
-    env_table[SLOT_CallNonvirtualObjectMethodA] = (void *)j_CallObject;
+    env_table[SLOT_CallNonvirtualObjectMethod] = (void *)j_call_object;
+    env_table[SLOT_CallNonvirtualObjectMethodV] = (void *)j_call_object_v;
+    env_table[SLOT_CallNonvirtualObjectMethodA] = (void *)j_call_object_a;
     for (int s = SLOT_CallNonvirtualBooleanMethod; s <= SLOT_CallNonvirtualVoidMethodA; s++)
         env_table[s] = (void *)j_prim;
     env_table[SLOT_CallNonvirtualFloatMethod] = (void *)j_float_call;
     env_table[SLOT_CallNonvirtualFloatMethodV] = (void *)j_float_call_v;
     env_table[SLOT_CallNonvirtualFloatMethodA] = (void *)j_float_call_v;
+    /* music surface also via the nonvirtual slots */
+    env_table[SLOT_CallNonvirtualLongMethod] = (void *)j_call_long;
+    env_table[SLOT_CallNonvirtualLongMethodV] = (void *)j_call_long_v;
+    env_table[SLOT_CallNonvirtualLongMethodA] = (void *)j_call_long_a;
+    env_table[SLOT_CallNonvirtualVoidMethod] = (void *)j_call_void;
+    env_table[SLOT_CallNonvirtualVoidMethodV] = (void *)j_call_void_v;
+    env_table[SLOT_CallNonvirtualVoidMethodA] = (void *)j_call_void_a;
 
     env_table[SLOT_GetFieldID] = (void *)j_GetFieldID;
     for (int s = SLOT_GetObjectField; s <= SLOT_GetDoubleField; s++)
@@ -878,14 +1082,21 @@ void pb_jni_init(void)
         env_table[s] = (void *)j_void;
 
     env_table[SLOT_GetStaticMethodID] = (void *)j_GetStaticMethodID;
-    env_table[SLOT_CallStaticObjectMethod] = (void *)j_CallStaticObject;
-    env_table[SLOT_CallStaticObjectMethodV] = (void *)j_CallStaticObject;
-    env_table[SLOT_CallStaticObjectMethodA] = (void *)j_CallStaticObject;
+    env_table[SLOT_CallStaticObjectMethod] = (void *)j_call_static_object;
+    env_table[SLOT_CallStaticObjectMethodV] = (void *)j_call_static_object_v;
+    env_table[SLOT_CallStaticObjectMethodA] = (void *)j_call_static_object_a;
     for (int s = SLOT_CallStaticBooleanMethod; s <= SLOT_CallStaticVoidMethodA; s++)
         env_table[s] = (void *)j_prim;
     env_table[SLOT_CallStaticFloatMethod] = (void *)j_float_call;
     env_table[SLOT_CallStaticFloatMethodV] = (void *)j_float_call_v;
     env_table[SLOT_CallStaticFloatMethodA] = (void *)j_float_call_v;
+    /* music surface also via the static slots */
+    env_table[SLOT_CallStaticLongMethod] = (void *)j_call_long;
+    env_table[SLOT_CallStaticLongMethodV] = (void *)j_call_long_v;
+    env_table[SLOT_CallStaticLongMethodA] = (void *)j_call_long_a;
+    env_table[SLOT_CallStaticVoidMethod] = (void *)j_call_void;
+    env_table[SLOT_CallStaticVoidMethodV] = (void *)j_call_void_v;
+    env_table[SLOT_CallStaticVoidMethodA] = (void *)j_call_void_a;
     env_table[SLOT_GetStaticFieldID] = (void *)j_GetStaticFieldID;
     for (int s = SLOT_GetStaticObjectField; s <= SLOT_GetStaticDoubleField; s++)
         env_table[s] = (void *)j_zero;

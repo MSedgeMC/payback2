@@ -371,7 +371,7 @@ const ramp = (samples) => {
     frames === 1024 && t.bytesFed === 4096 && t.framesFed === 1024 &&
     t.ringAvailableFrames === 1024 && t.state === AUDIO_STATE.UNAVAILABLE,
     `frames=${frames} bytes=${t.bytesFed}`);
-  const ok = await sink.resume();
+  const ok = await sink.resume({ fromGesture: true });
   check("resume() on an inert sink resolves false and does not throw", ok === false);
   sink.close();
 }
@@ -403,7 +403,7 @@ const ramp = (samples) => {
   const ctx = new FakeCtx();
   const sink = createAudioSink({ sampleRate: 44100, channels: 2,
     audioContextCtor: function () { return ctx; } });
-  const resumed = await sink.resume();
+  const resumed = await sink.resume({ fromGesture: true });
   const frames = sink.push(ramp(2048));
   const t = sink.telemetry();
   check("scriptprocessor fallback counts posted frames (transfer-safe counter)",
@@ -414,10 +414,552 @@ const ramp = (samples) => {
   check("closed sink stops accepting new audio",
     sink.state === AUDIO_STATE.CLOSED && sink.push(ramp(2048)) === 0);
 }
+
+{
+  // AudioContext interruption recovery (GOAL §10 L2): a running context is
+  // interrupted by the OS/browser, PCM keeps arriving while it is down, and
+  // the return to "running" must flush every stale backlog instead of
+  // replaying it. Driven through the ScriptProcessor fallback so the exact
+  // samples that would be heard are observable.
+  class FakeCtx2 {
+    constructor() {
+      this.state = "suspended"; this.sampleRate = 44100; this.currentTime = 0;
+      this.destination = {}; this.processors = []; this.onstatechange = null;
+    }
+    setState(s) { this.state = s; if (this.onstatechange) this.onstatechange(); }
+    async resume() { this.setState("running"); }
+    createScriptProcessor(quantum, inCh, outCh) {
+      const proc = { quantum, inCh, outCh, connect() {}, disconnect() {},
+        onaudioprocess: null };
+      this.processors.push(proc);
+      return proc;
+    }
+    close() { this.state = "closed"; }
+  }
+  const constPcm = (v, n = 1024) => {
+    const b = new Uint8Array(n * 4); const dv = new DataView(b.buffer);
+    for (let i = 0; i < n * 2; i++) dv.setInt16(i * 2, v, true);
+    return b;
+  };
+  const driveScript = (proc, frames = 2048) => {
+    const chans = [new Float32Array(frames), new Float32Array(frames)];
+    proc.onaudioprocess({ outputBuffer: { numberOfChannels: 2, length: frames,
+      getChannelData: (c) => chans[c] } });
+    return chans;
+  };
+  const allZero = (ch) => ch.every((v) => v === 0);
+  const ctx = new FakeCtx2();
+  const sink = createAudioSink({ sampleRate: 44100, channels: 2,
+    audioContextCtor: function () { return ctx; } });
+  const resumed = await sink.resume({ fromGesture: true });
+  const proc = ctx.processors[0];
+  check("interruption fixture starts running via ScriptProcessor fallback",
+    resumed === true && sink.state === AUDIO_STATE.RUNNING &&
+    sink.telemetry().worklet === "scriptprocessor" && !!proc);
+  sink.push(constPcm(1000)); // A: drained into the script fifo
+  let t = sink.telemetry();
+  check("pre-interruption PCM posts normally",
+    t.framesPosted === 1024 && t.bufferedFrames === 1024, `posted=${t.framesPosted}`);
+  ctx.setState("interrupted"); // OS interruption while RUNNING
+  t = sink.telemetry();
+  check("interruption leaves RUNNING, is counted and names the ctx state",
+    sink.state === AUDIO_STATE.SUSPENDED && !sink.running &&
+    t.state !== "running" && t.interruptions === 1 &&
+    t.contextState === "interrupted" && t.lastStateChange === "interrupted",
+    JSON.stringify({ state: t.state, interruptions: t.interruptions,
+      contextState: t.contextState }));
+  const pushedWhileDown = sink.push(constPcm(2000)); // B: producer never throws
+  t = sink.telemetry();
+  check("PCM pushed while interrupted is accepted into the ring, not posted",
+    pushedWhileDown === 1024 && t.framesPosted === 1024 &&
+    t.ringAvailableFrames === 1024 && t.bufferedFrames >= 0,
+    `ring=${t.ringAvailableFrames} buffered=${t.bufferedFrames}`);
+  ctx.setState("running"); // browser-driven return: statechange recovery
+  t = sink.telemetry();
+  check("return to running recovers once and clears the stale backlog",
+    sink.state === AUDIO_STATE.RUNNING && t.recoveries === 1 &&
+    t.interruptions === 1 && t.ringAvailableFrames === 0 && t.bufferedFrames === 0,
+    JSON.stringify({ recoveries: t.recoveries, buffered: t.bufferedFrames }));
+  check("stale pre-/during-interruption PCM is not played after recovery",
+    allZero(driveScript(proc)[0]));
+  sink.push(constPcm(3000)); // C: first fresh audio after recovery
+  const fresh = driveScript(proc)[0];
+  check("fresh PCM posts and plays correctly after recovery",
+    near(fresh[0], 3000 / 32768, 1e-9) && near(fresh[1023], 3000 / 32768, 1e-9) &&
+    sink.telemetry().framesPosted === 2048 && sink.bufferedFrames() >= 0,
+    `first=${fresh[0]} posted=${sink.telemetry().framesPosted}`);
+  // Second episode, this time driven back by resume() from a gesture
+  // (a no-gesture call would now defer without calling ctx.resume()).
+  ctx.setState("suspended");
+  t = sink.telemetry();
+  check("second interruption is counted separately",
+    t.interruptions === 2 && sink.state === AUDIO_STATE.SUSPENDED);
+  sink.push(constPcm(4000)); // D
+  ctx.currentTime = 5; // wall clock jumps while suspended: pacing must stay sane
+  const resumed2 = await sink.resume({ fromGesture: true });
+  t = sink.telemetry();
+  check("resume()-driven return recovers without double-flush artefacts",
+    resumed2 === true && sink.state === AUDIO_STATE.RUNNING &&
+    t.recoveries === 2 && t.ringAvailableFrames === 0 && t.bufferedFrames >= 0,
+    JSON.stringify({ recoveries: t.recoveries, buffered: t.bufferedFrames }));
+  check("PCM queued during the interruption is discarded by resume() recovery",
+    allZero(driveScript(proc)[0]));
+  sink.push(constPcm(5000)); // E
+  const fresh2 = driveScript(proc)[0];
+  t = sink.telemetry();
+  check("audio dwells correctly again after resume() recovery",
+    near(fresh2[0], 5000 / 32768, 1e-9) && t.framesPosted === 3072 &&
+    t.bufferedFrames >= 0 && t.lastStateChange === "running",
+    `posted=${t.framesPosted} buffered=${t.bufferedFrames}`);
+  sink.close();
+  check("interrupted-then-closed sink stays closed and inert",
+    sink.state === AUDIO_STATE.CLOSED && sink.push(constPcm(6000)) === 0 &&
+    sink.telemetry().interruptions === 2);
+}
+{
+  // Chromium coalescing wedge, Wave-15 (live Chrome 158 evidence supersedes
+  // the Wave-14 re-drive assumption): ctx.resume() with no activation
+  // returns a promise pending forever, and later calls during activation
+  // return that SAME pending promise (activation ignored).  A fresh
+  // resume() with _activation === true at call time (and no pending
+  // promise) transitions to running.  The sink must therefore NEVER call
+  // ctx.resume() without a gesture.  FakeCtx4 emulates exactly that.
+  class FakeCtx4 {
+    constructor() {
+      this.state = 'suspended'; this.sampleRate = 44100; this.currentTime = 0;
+      this.destination = {}; this.processors = []; this.onstatechange = null;
+      this._activation = false; this._pending = null; this.resumeCalls = 0;
+    }
+    setState(s) { this.state = s; if (this.onstatechange) this.onstatechange(); }
+    resume() {
+      this.resumeCalls++;
+      if (this._pending) return this._pending; // coalesced: activation ignored
+      if (this._activation) { this.setState('running'); return Promise.resolve(); }
+      this._pending = new Promise(() => {});
+      return this._pending;
+    }
+    createScriptProcessor(quantum, inCh, outCh) {
+      const proc = { quantum, inCh, outCh, connect() {}, disconnect() {},
+        onaudioprocess: null };
+      this.processors.push(proc);
+      return proc;
+    }
+    close() { this.state = 'closed'; }
+  }
+  const pcm4 = (v, n = 1024) => {
+    const b = new Uint8Array(n * 4); const dv = new DataView(b.buffer);
+    for (let i = 0; i < n * 2; i++) dv.setInt16(i * 2, v, true);
+    return b;
+  };
+  const drive4 = (proc, frames = 2048) => {
+    const chans = [new Float32Array(frames), new Float32Array(frames)];
+    proc.onaudioprocess({ outputBuffer: { numberOfChannels: 2, length: frames,
+      getChannelData: (c) => chans[c] } });
+    return chans;
+  };
+  // Fixture self-check: a bare no-activation resume() parks, and a second
+  // call made WITH activation still returns the same pending promise.
+  {
+    const bare = new FakeCtx4();
+    const pa = bare.resume();
+    bare._activation = true;
+    const pb = bare.resume();
+    let bareSettled = false;
+    pa.then(() => { bareSettled = true; });
+    await Promise.resolve(); await Promise.resolve();
+    check('Chromium-fake coalescing: later activation call returns same pending promise',
+      pa === pb && !bareSettled && bare.state === 'suspended' && bare.resumeCalls === 2);
+  }
+  let activation4 = false;
+  let constructions4 = 0;
+  let ctx4 = null;
+  const sink4 = createAudioSink({ sampleRate: 44100, channels: 2,
+    audioContextCtor: function () {
+      constructions4++; ctx4 = new FakeCtx4(); ctx4._activation = activation4;
+      return ctx4;
+    } });
+  // (c) Creation without a gesture: no context is created, false promptly.
+  const r0 = await sink4.resume({ fromGesture: false });
+  let t4 = sink4.telemetry();
+  check('creation without gesture creates no context (idle, deferred, false)',
+    r0 === false && constructions4 === 0 && ctx4 === null &&
+    sink4.state === AUDIO_STATE.IDLE && t4.contextState === null &&
+    t4.resumeDeferredNoGesture === 1 && t4.pendingGestureResume === true,
+    'state=' + sink4.state + ' constructions=' + constructions4);
+  // Creation from a gesture: existing flow, incl. driveContextResume.
+  activation4 = true;
+  const r1 = await sink4.resume({ fromGesture: true });
+  t4 = sink4.telemetry();
+  check('creation from gesture creates ctx and runs',
+    r1 === true && constructions4 === 1 && !!ctx4 &&
+    sink4.state === AUDIO_STATE.RUNNING && ctx4.state === 'running' &&
+    ctx4.resumeCalls === 1 && t4.pendingGestureResume === false,
+    'state=' + sink4.state + ' calls=' + (ctx4 && ctx4.resumeCalls));
+  const proc4 = ctx4.processors[0];
+  sink4.push(pcm4(1000)); // A: posted to the script fifo
+  ctx4.setState('suspended'); // interruption while RUNNING
+  sink4.push(pcm4(2000)); // B: stale PCM accumulated while down
+  activation4 = false; ctx4._activation = false;
+  const callsBefore4 = ctx4.resumeCalls;
+  // (a) No-gesture resume after interruption: ctx.resume NOT called at all,
+  // resolves false promptly (awaiting it here proves it is not pending),
+  // sink stays suspended, nothing flushed, deferred counted per call.
+  const rDef = await sink4.resume({ fromGesture: false });
+  const rDef2 = await sink4.resume(); // default is also NOT from gesture
+  t4 = sink4.telemetry();
+  check('(a) interruption + no-gesture resume: ctx.resume not called, deferred, no flush',
+    rDef === false && rDef2 === false && ctx4.resumeCalls === callsBefore4 &&
+    sink4.state === AUDIO_STATE.SUSPENDED && ctx4.state === 'suspended' &&
+    t4.interruptions === 1 && t4.recoveries === 0 &&
+    t4.resumeDeferredNoGesture === 3 && t4.pendingGestureResume === true &&
+    t4.ringAvailableFrames === 1024 && t4.framesPosted === 1024,
+    'calls=' + ctx4.resumeCalls + ' deferred=' + t4.resumeDeferredNoGesture +
+    ' ring=' + t4.ringAvailableFrames);
+  // (b) The next gesture: exactly one ctx.resume(), recovery exactly once.
+  ctx4._activation = true; activation4 = true;
+  const r2 = await sink4.resume({ fromGesture: true });
+  t4 = sink4.telemetry();
+  check('(b) gesture resume after deferral recovers exactly once',
+    r2 === true && ctx4.resumeCalls === callsBefore4 + 1 &&
+    sink4.state === AUDIO_STATE.RUNNING && ctx4.state === 'running' &&
+    t4.interruptions === 1 && t4.recoveries === 1 &&
+    t4.pendingGestureResume === false &&
+    t4.ringAvailableFrames === 0 && t4.bufferedFrames === 0,
+    'calls=' + ctx4.resumeCalls + ' recoveries=' + t4.recoveries);
+  check('stale PCM flushed on deferred recovery, nothing stale is played',
+    drive4(proc4)[0].every((v) => v === 0));
+  sink4.push(pcm4(3000)); // fresh PCM after recovery
+  const fresh4 = drive4(proc4)[0];
+  check('fresh PCM plays after deferred recovery',
+    near(fresh4[0], 3000 / 32768, 1e-9) && near(fresh4[1023], 3000 / 32768, 1e-9) &&
+    sink4.telemetry().framesPosted === 2048,
+    'posted=' + sink4.telemetry().framesPosted);
+  // (d) Already-running gesture resume stays a true no-op.
+  sink4.push(pcm4(4000));
+  const okAgain4 = await sink4.resume({ fromGesture: true });
+  const played4 = drive4(proc4)[0];
+  t4 = sink4.telemetry();
+  check('(d) already-running gesture resume is a no-op (true, no ctx.resume, no flush)',
+    okAgain4 === true && ctx4.resumeCalls === callsBefore4 + 1 &&
+    t4.recoveries === 1 && near(played4[0], 4000 / 32768, 1e-9) &&
+    t4.framesPosted === 3072,
+    'calls=' + ctx4.resumeCalls + ' posted=' + t4.framesPosted);
+  sink4.close();
+}
+{
+  // Wedged-promise recovery (live Chromium evidence): the context DOES
+  // transition to "running" on a gesture resume, but the coalesced
+  // resume() promise never resolves and onstatechange for the running
+  // transition does not fire.  driveContextResume must therefore race
+  // ctx.resume() against polling ctx.state, bounded by a timeout.
+  // FakeCtx5.resume() NEVER settles; _simulateBrowserResume() flips the
+  // state with NO onstatechange and NO promise resolution, exactly the
+  // observed browser behaviour.
+  class FakeCtx5 {
+    constructor() {
+      this.state = "suspended"; this.sampleRate = 44100; this.currentTime = 0;
+      this.destination = {}; this.processors = []; this.onstatechange = null;
+      this.resumeCalls = 0;
+    }
+    setState(s) { this.state = s; if (this.onstatechange) this.onstatechange(); }
+    resume() { this.resumeCalls++; return new Promise(() => {}); }
+    _simulateBrowserResume() { this.state = "running"; }
+    createScriptProcessor(quantum, inCh, outCh) {
+      const proc = { quantum, inCh, outCh, connect() {}, disconnect() {},
+        onaudioprocess: null };
+      this.processors.push(proc);
+      return proc;
+    }
+    close() { this.state = "closed"; }
+  }
+  const pcm5 = (v, n = 1024) => {
+    const b = new Uint8Array(n * 4); const dv = new DataView(b.buffer);
+    for (let i = 0; i < n * 2; i++) dv.setInt16(i * 2, v, true);
+    return b;
+  };
+  const drive5 = (proc, frames = 2048) => {
+    const chans = [new Float32Array(frames), new Float32Array(frames)];
+    proc.onaudioprocess({ outputBuffer: { numberOfChannels: 2, length: frames,
+      getChannelData: (c) => chans[c] } });
+    return chans;
+  };
+  const sleep5 = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Fixture self-check: resume() parks forever, state flips silently.
+  {
+    const bare5 = new FakeCtx5();
+    let settled5 = false;
+    bare5.resume().then(() => { settled5 = true; }, () => { settled5 = true; });
+    await sleep5(20);
+    const parked5 = !settled5 && bare5.state === "suspended";
+    bare5._simulateBrowserResume();
+    await sleep5(20);
+    check('wedged fake: resume() never settles, simulate flips state silently',
+      parked5 && !settled5 && bare5.state === "running");
+  }
+  let ctx5 = null;
+  const sink5 = createAudioSink({ sampleRate: 44100, channels: 2,
+    resumePollMs: 10, resumeTimeoutMs: 150,
+    audioContextCtor: function () { ctx5 = new FakeCtx5(); return ctx5; } });
+  const waitResumeCalls5 = async (n) => {
+    for (let i = 0; i < 500 && (!ctx5 || ctx5.resumeCalls < n); i++) await sleep5(1);
+  };
+  // Creation gesture: poll (not the wedged promise) drives RUNNING.
+  const pStart5 = sink5.resume({ fromGesture: true });
+  await waitResumeCalls5(1);
+  ctx5._simulateBrowserResume();
+  const rStart5 = await pStart5;
+  let t5 = sink5.telemetry();
+  check('creation recovers via ctx.state poll despite never-settling resume()',
+    rStart5 === true && sink5.state === AUDIO_STATE.RUNNING &&
+    ctx5.state === "running" && t5.recoveries === 0 &&
+    t5.lastStateChange === "suspended" && t5.resumeTimeouts === 0 &&
+    t5.resumePollMs === 10 && t5.resumeTimeoutMs === 150,
+    JSON.stringify({ state: t5.state, last: t5.lastStateChange }));
+  const proc5 = ctx5.processors[0];
+  sink5.push(pcm5(1000)); // A: posted
+  ctx5.setState("suspended"); // interruption while RUNNING (event fires)
+  sink5.push(pcm5(2000)); // B: stale, ring only
+  // Gesture recovery: simulate the silent browser transition ~poll later.
+  const pRec5 = sink5.resume({ fromGesture: true });
+  await waitResumeCalls5(2);
+  const simAt5 = Date.now();
+  ctx5._simulateBrowserResume(); // NO onstatechange, promise still wedged
+  const rRec5 = await pRec5;
+  const recElapsed5 = Date.now() - simAt5;
+  t5 = sink5.telemetry();
+  check('gesture resume recovers via poll within ~200ms (no event, wedged promise)',
+    rRec5 === true && recElapsed5 <= 200 && sink5.state === AUDIO_STATE.RUNNING &&
+    ctx5.state === "running" && t5.interruptions === 1 && t5.recoveries === 1 &&
+    t5.pendingGestureResume === false && t5.ringAvailableFrames === 0 &&
+    t5.framesPosted === 1024 && t5.lastStateChange === "suspended" &&
+    t5.resumeTimeouts === 0,
+    'elapsed=' + recElapsed5 + 'ms recoveries=' + t5.recoveries);
+  check('stale PCM flushed by poll-driven recovery, nothing stale played',
+    drive5(proc5)[0].every((v) => v === 0));
+  sink5.push(pcm5(3000)); // C: fresh PCM after recovery
+  const fresh5 = drive5(proc5)[0];
+  check('fresh PCM plays and framesPosted advances after poll recovery',
+    near(fresh5[0], 3000 / 32768, 1e-9) && near(fresh5[1023], 3000 / 32768, 1e-9) &&
+    sink5.telemetry().framesPosted === 2048,
+    'posted=' + sink5.telemetry().framesPosted);
+  // Timeout path: ctx never transitions.  Bounded false + SUSPENDED +
+  // pendingGestureResume; a later gesture re-drives successfully.
+  ctx5.setState("suspended"); // second interruption
+  sink5.push(pcm5(4000)); // D: stale, ring only
+  const t0to5 = Date.now();
+  const rTimeout5 = await sink5.resume({ fromGesture: true });
+  const timeoutElapsed5 = Date.now() - t0to5;
+  t5 = sink5.telemetry();
+  check('resume timeout: bounded false, SUSPENDED, pendingGestureResume, no flush',
+    rTimeout5 === false && timeoutElapsed5 >= 100 && timeoutElapsed5 < 2000 &&
+    sink5.state === AUDIO_STATE.SUSPENDED && ctx5.state === "suspended" &&
+    t5.pendingGestureResume === true && t5.interruptions === 2 &&
+    t5.recoveries === 1 && t5.resumeTimeouts === 1 &&
+    t5.ringAvailableFrames === 1024 && t5.framesPosted === 2048,
+    'elapsed=' + timeoutElapsed5 + 'ms timeouts=' + t5.resumeTimeouts);
+  const pAgain5 = sink5.resume({ fromGesture: true });
+  await waitResumeCalls5(4);
+  ctx5._simulateBrowserResume();
+  const rAgain5 = await pAgain5;
+  t5 = sink5.telemetry();
+  check('later gesture re-drives after timeout and recovers exactly once more',
+    rAgain5 === true && sink5.state === AUDIO_STATE.RUNNING &&
+    t5.recoveries === 2 && t5.pendingGestureResume === false &&
+    t5.ringAvailableFrames === 0 && t5.resumeTimeouts === 1,
+    'recoveries=' + t5.recoveries);
+  sink5.push(pcm5(5000)); // E: fresh PCM after re-drive
+  const freshAgain5 = drive5(proc5)[0];
+  check('fresh PCM plays after post-timeout re-drive recovery',
+    near(freshAgain5[0], 5000 / 32768, 1e-9) &&
+    sink5.telemetry().framesPosted === 3072,
+    'posted=' + sink5.telemetry().framesPosted);
+  sink5.close();
+}
+{
+  // A ctx.resume() rejection must still win the race and land in FAILED
+  // (the poll must not swallow it into a hang or a timeout).
+  class FakeCtxReject {
+    constructor() {
+      this.state = "suspended"; this.sampleRate = 44100; this.currentTime = 0;
+      this.destination = {}; this.processors = []; this.onstatechange = null;
+    }
+    resume() { return Promise.reject(new Error("resume denied")); }
+    createScriptProcessor() {
+      const proc = { connect() {}, disconnect() {}, onaudioprocess: null };
+      this.processors.push(proc);
+      return proc;
+    }
+    close() { this.state = "closed"; }
+  }
+  const ctxR = new FakeCtxReject();
+  const sinkR = createAudioSink({ sampleRate: 44100, channels: 2,
+    resumePollMs: 10, resumeTimeoutMs: 150,
+    audioContextCtor: function () { return ctxR; } });
+  const t0R = Date.now();
+  const rR = await sinkR.resume({ fromGesture: true });
+  const elapsedR = Date.now() - t0R;
+  const tR = sinkR.telemetry();
+  check('ctx.resume() rejection propagates through race to FAILED (no hang)',
+    rR === false && elapsedR < 2000 && sinkR.state === AUDIO_STATE.FAILED &&
+    /resume denied/.test(tR.error || "") && tR.resumeTimeouts === 0,
+    'state=' + tR.state + ' error=' + tR.error);
+  sinkR.close();
+}
+{
+  // A context whose onstatechange is not assignable (frozen fake) must not
+  // crash resume(): the handler install is best-effort by design.
+  let fst = "running";
+  const fctx = Object.freeze({
+    sampleRate: 44100, currentTime: 0, destination: {},
+    get state() { return fst; },
+    async resume() { fst = "running"; },
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; },
+    close() {},
+  });
+  const sink = createAudioSink({ sampleRate: 44100, channels: 2,
+    audioContextCtor: function () { return fctx; } });
+  const ok = await sink.resume({ fromGesture: true });
+  check("frozen ctx (unassignable onstatechange) still resumes and accepts PCM",
+    ok === true && sink.state === AUDIO_STATE.RUNNING && sink.push(ramp(2048)) === 1024,
+    sink.state);
+  sink.close();
+}
 {
   check("worklet source registers a processor and never touches the network",
     /registerProcessor\(\s*["']pb-audio-sink["']/.test(WORKLET_SOURCE) &&
     !/import\s|fetch\(|https?:/.test(WORKLET_SOURCE));
+}
+{
+  // AudioWorklet addModule hang/rejection fallback (live bug in OpenCode's
+  // built-in Chromium: addModule(blobUrl) never settles while
+  // createScriptProcessor works).  A timeout or rejection must degrade to
+  // ScriptProcessorNode instead of pinning resume() in STARTING / FAILED.
+  const pcmConst = (v, n = 1024) => {
+    const b = new Uint8Array(n * 4); const dv = new DataView(b.buffer);
+    for (let i = 0; i < n * 2; i++) dv.setInt16(i * 2, v, true);
+    return b;
+  };
+  const driveScript2 = (proc, frames = 2048) => {
+    const chans = [new Float32Array(frames), new Float32Array(frames)];
+    proc.onaudioprocess({ outputBuffer: { numberOfChannels: 2, length: frames,
+      getChannelData: (c) => chans[c] } });
+    return chans;
+  };
+  class FakeWorkletCtx {
+    constructor(addModule) {
+      this.state = "suspended"; this.sampleRate = 44100; this.currentTime = 0;
+      this.destination = {}; this.processors = []; this.onstatechange = null;
+      this.audioWorklet = { addModule };
+    }
+    setState(s) { this.state = s; if (this.onstatechange) this.onstatechange(); }
+    async resume() { this.setState("running"); }
+    createScriptProcessor(quantum, inCh, outCh) {
+      const proc = { quantum, inCh, outCh, connect() {}, disconnect() {},
+        onaudioprocess: null };
+      this.processors.push(proc);
+      return proc;
+    }
+    close() { this.state = "closed"; }
+  }
+  // (a) addModule never settles (exact OpenCode WebView hang reproduction).
+  {
+    const ctx = new FakeWorkletCtx(() => new Promise(() => {}));
+    const sink = createAudioSink({ sampleRate: 44100, channels: 2,
+      workletTimeoutMs: 25, audioContextCtor: function () { return ctx; } });
+    const startedAt = Date.now();
+    const resumed = await sink.resume({ fromGesture: true });
+    const elapsed = Date.now() - startedAt;
+    const proc = ctx.processors[0];
+    let t = sink.telemetry();
+    check("hanging addModule times out and falls back to scriptprocessor",
+      resumed === true && elapsed < 2000 && sink.state === AUDIO_STATE.RUNNING &&
+      t.worklet === "scriptprocessor" && !!proc &&
+      /timed out/i.test(t.workletFallbackReason || ""),
+      "elapsed=" + elapsed + "ms reason=" + t.workletFallbackReason);
+    sink.push(pcmConst(1000));
+    const played = driveScript2(proc)[0];
+    t = sink.telemetry();
+    check("fallback sink posts and plays PCM frames",
+      near(played[0], 1000 / 32768, 1e-9) && t.framesPosted === 1024,
+      "posted=" + t.framesPosted);
+    // L2 interruption/recovery must survive the fallback path too.
+    ctx.setState("interrupted");
+    sink.push(pcmConst(2000)); // lands in the ring while down
+    ctx.setState("running");
+    t = sink.telemetry();
+    check("fallback sink still recovers from interruption (L2)",
+      sink.state === AUDIO_STATE.RUNNING && t.interruptions === 1 &&
+      t.recoveries === 1 && t.ringAvailableFrames === 0 &&
+      t.worklet === "scriptprocessor",
+      JSON.stringify({ interruptions: t.interruptions, recoveries: t.recoveries }));
+    check("stale PCM is not played after fallback recovery",
+      driveScript2(proc)[0].every((v) => v === 0));
+    sink.push(pcmConst(3000));
+    const fresh = driveScript2(proc)[0];
+    check("fresh PCM plays after fallback recovery",
+      near(fresh[0], 3000 / 32768, 1e-9) &&
+      sink.telemetry().framesPosted === 2048,
+      "posted=" + sink.telemetry().framesPosted);
+    sink.close();
+  }
+  // (b) addModule rejects immediately (strict CSP blocking blob:).
+  {
+    const ctx = new FakeWorkletCtx(() =>
+      Promise.reject(new Error("CSP blocked blob: module")));
+    const sink = createAudioSink({ sampleRate: 44100, channels: 2,
+      audioContextCtor: function () { return ctx; } });
+    const resumed = await sink.resume({ fromGesture: true });
+    const proc = ctx.processors[0];
+    const t = sink.telemetry();
+    check("rejected addModule falls back to scriptprocessor, not FAILED",
+      resumed === true && sink.state === AUDIO_STATE.RUNNING &&
+      sink.state !== AUDIO_STATE.FAILED && t.worklet === "scriptprocessor" &&
+      /CSP/.test(t.workletFallbackReason || "") && !!proc,
+      "state=" + t.state + " reason=" + t.workletFallbackReason);
+    sink.push(pcmConst(4000));
+    check("CSP-fallback sink posts and plays PCM",
+      near(driveScript2(proc)[0][0], 4000 / 32768, 1e-9) &&
+      sink.telemetry().framesPosted === 1024);
+    sink.close();
+  }
+  // (c) addModule resolves and AudioWorkletNode exists: worklet path stands.
+  {
+    const prevAWN = globalThis.AudioWorkletNode;
+    const posted = [];
+    globalThis.AudioWorkletNode = class FakeWorkletNode {
+      constructor(c, name, opts) {
+        this.ctxArg = c; this.name = name; this.opts = opts;
+        this.port = { onmessage: null,
+          postMessage: (m) => posted.push(m) };
+      }
+      connect() {}
+      disconnect() {}
+    };
+    try {
+      const ctx = new FakeWorkletCtx(async () => {});
+      const sink = createAudioSink({ sampleRate: 44100, channels: 2,
+        audioContextCtor: function () { return ctx; } });
+      const resumed = await sink.resume({ fromGesture: true });
+      let t = sink.telemetry();
+      check("resolving addModule still uses audioworklet (no fallback)",
+        resumed === true && sink.state === AUDIO_STATE.RUNNING &&
+        t.worklet === "audioworklet" && t.workletFallbackReason === null &&
+        ctx.processors.length === 0 &&
+        sink.stats.workletFallbackReason === null,
+        "worklet=" + t.worklet + " reason=" + t.workletFallbackReason);
+      sink.push(pcmConst(7000));
+      t = sink.telemetry();
+      const pcmMsgs = posted.filter((m) => m.type === "pcm");
+      check("worklet sink posts PCM through the worklet port",
+        pcmMsgs.length === 1 && pcmMsgs[0].data.length === 2048 &&
+        t.framesPosted === 1024,
+        "pcmMsgs=" + pcmMsgs.length + " allMsgs=" + posted.length);
+      sink.close();
+    } finally {
+      if (prevAWN === undefined) delete globalThis.AudioWorkletNode;
+      else globalThis.AudioWorkletNode = prevAWN;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

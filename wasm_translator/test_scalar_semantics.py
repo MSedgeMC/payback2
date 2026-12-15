@@ -13,6 +13,7 @@ import subprocess
 import capstone
 
 import translate as T
+import translate_cfg as C
 import scene_scalar as S
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -362,6 +363,96 @@ def c_bfi(o):
 case("bfi w2,w8,#0x18,#8", A_BFI,
      regs={"g2": 0, "g8": 0x5A}, check=c_bfi)
 
+
+# --- BFC (BFI with zero source) ----------------------------------------------
+def c_bfc(o):
+    # bfc x0,#0x20,#0x20 clears bits 32..63, preserves bits 0..31
+    assert hx(o["g0"]) == hx(0x00000000FFFFFFFF), o["g0"]
+
+
+case("bfc x0,#0x20,#0x20 clears bits 32..63", 0x1A58C4,
+     args=[(1 << 64) - 1, 0, 0, 0, 0, 0, 0, 0], check=c_bfc)
+
+
+# --- HINT-space PAC aliases are NOPs -------------------------------------------
+def c_autia1716(o):
+    assert hx(o["g16"]) == hx(0x1234) and hx(o["g17"]) == hx(0x5678), o
+
+
+case("autia1716 is a NOP (PAC absent)", 0x375CBC,
+     regs={"g16": 0x1234, "g17": 0x5678}, check=c_autia1716)
+
+
+def c_autib1716(o):
+    assert hx(o["g16"]) == hx(0x1234) and hx(o["g17"]) == hx(0x5678), o
+
+
+case("autib1716 is a NOP (PAC absent)", 0x375C88,
+     regs={"g16": 0x1234, "g17": 0x5678}, check=c_autib1716)
+
+
+# --- LSE atomics: CAS / SWP / LDADD return the OLD value -----------------------
+def c_casal_success(o):
+    assert o["mem:a"] == "bebafecaefbeadde", o.get("mem:a")
+    assert hx(o["g0"]) == hx(0x1122334455667788), o["g0"]
+
+
+case("casal x0,x1,[x2] success stores and returns old", 0x3741B0,
+     args=[0x1122334455667788, 0xDEADBEEFCAFEBABE, 0xB000, 0, 0, 0, 0, 0],
+     mem={"a": [0xB000, "8877665544332211"]}, check=c_casal_success)
+
+
+def c_casal_failure(o):
+    assert o["mem:a"] == "8877665544332211", o.get("mem:a")
+    assert hx(o["g0"]) == hx(0x1122334455667788), o["g0"]
+
+
+case("casal x0,x1,[x2] failure leaves memory and returns old", 0x3741B0,
+     args=[0, 0xDEADBEEFCAFEBABE, 0xB000, 0, 0, 0, 0, 0],
+     mem={"a": [0xB000, "8877665544332211"]}, check=c_casal_failure)
+
+
+def c_swpal(o):
+    # swpal x0,x0,[x1]: Rd == source; old value returns in x0, x0's value stored
+    assert o["mem:a"] == "5555555555555555", o.get("mem:a")
+    assert hx(o["g0"]) == hx(0x1111111111111111), o["g0"]
+
+
+case("swpal x0,x0,[x1] swaps and returns old", 0x374500,
+     args=[0x5555555555555555, 0xB100, 0, 0, 0, 0, 0, 0],
+     mem={"a": [0xB100, "1111111111111111"]}, check=c_swpal)
+
+
+def c_ldaddal_w(o):
+    # ldaddal w0,w0,[x1]: 32-bit wrapping add, old returned zero-extended
+    assert o["mem:a"] == "10000000", o.get("mem:a")
+    assert hx(o["g0"]) == hx(0xFFFFFFF0), o["g0"]
+
+
+case("ldaddal w0,w0,[x1] wraps in 32 bits, zero-extends old", 0x374530,
+     args=[0x20, 0xB200, 0, 0, 0, 0, 0, 0],
+     mem={"a": [0xB200, "f0ffffff"]}, check=c_ldaddal_w)
+
+
+def c_ldadd_x(o):
+    assert o["mem:a"] == "0300000000000000", o.get("mem:a")
+    assert hx(o["g0"]) == hx((1 << 64) - 2), o["g0"]
+
+
+case("ldadd x0,x0,[x1] wraps in 64 bits and returns old", 0x374560,
+     args=[5, 0xB300, 0, 0, 0, 0, 0, 0],
+     mem={"a": [0xB300, "feffffffffffffff"]}, check=c_ldadd_x)
+
+
+def c_ldaddal_x(o):
+    assert o["mem:a"] == "3222222222222222", o.get("mem:a")
+    assert hx(o["g0"]) == hx(0x2222222222222222), o["g0"]
+
+
+case("ldaddal x0,x0,[x1] adds and returns old", 0x374590,
+     args=[0x10, 0xB400, 0, 0, 0, 0, 0, 0],
+     mem={"a": [0xB400, "2222222222222222"]}, check=c_ldaddal_x)
+
 # --- SIMD loads/stores via v128 bank -----------------------------------------
 def c_ldr_s(o):
     assert hx(o["g10"]) == hx(0x4000)
@@ -460,8 +551,32 @@ case_raw("sdiv divisor=0 returns 0", 0x9AC20C20, c_sdiv_zero,
          args=[0, 9, 0, 0, 0, 0, 0, 0])
 
 
+def c_llsc_no_yield():
+    """D1: no JSPI yield at a block boundary inside an open LL/SC window."""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+    insns = list(md.disasm(T.bytes_at(SEGS, 0x3741A0, 13 * 4), 0x3741A0))
+    assert insns[7].mnemonic == "ldaxr" and insns[9].mnemonic == "b.ne" \
+        and insns[10].mnemonic == "stlxr", [i.mnemonic for i in insns]
+    # Blocks: [0..3] [4..5] [6] [7..9] [10..11] [12]; only block 3 (ending at
+    # b.ne, between ldaxr and stlxr) may not yield.
+    assert C.llsc_no_yield_blocks(insns, [0, 4, 6, 7, 10, 12]) == {3}
+    # Adjacent pair in a single block: yield after the SC is safe.
+    assert C.llsc_no_yield_blocks([insns[7], insns[10]], [0]) == set()
+    # Split pair: the block ending between LL and SC is suppressed.
+    assert C.llsc_no_yield_blocks([insns[7], insns[8], insns[10]], [0, 2]) == {0}
+
+
 def main():
     passed = failed = 0
+    try:
+        c_llsc_no_yield()
+    except AssertionError as exc:
+        failed += 1
+        print("FAIL %-58s : %s" % ("llsc_no_yield_blocks D1 window", exc))
+    else:
+        passed += 1
+        print("PASS %-58s : %s" % ("llsc_no_yield_blocks D1 window", "0x3741a0"))
     for name, addr, regs, flags, vecs, mem, check, args in CASES:
         ins, body = lower_at(addr)
         out = run_case(body, regs, flags, vecs, mem, args)

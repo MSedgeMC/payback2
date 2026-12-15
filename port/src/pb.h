@@ -82,6 +82,10 @@ void pb_shim_install_egl(void);     /* real EGL/GLES2 via ANGLE (Metal);
                                      * falls back silently to the zero stubs  */
 void pb_shim_install_opensl(void);  /* minimal OpenSL ES object model (silent)  */
 void pb_opensl_fixup_slots(void);   /* force guest SL_IID_* GOT slots after wire */
+void pb_opensl_audio_shutdown(void); /* stop sink, close WAV, print summary once */
+void pb_music_start(int track);   /* ANDROID_startMusic(int): -2 bundled vol 1.0, 0 host playlist vol 0.2 (music_macos.m) */
+void pb_music_stop(void);         /* ANDROID_stopMusic(): stop + rewind */
+void pb_music_shutdown(void);     /* log + stop player once, from pb_graceful_exit */
 void pb_jni_lang_fixup(void);       /* seed the glyph language-row index         */
 
 /* ---- window + presentation (window.m) ---------------------------------- */
@@ -121,6 +125,21 @@ void pb_input_capture_aim_button(int down);
 void pb_input_capture_aim(double dx, double dy);
 void pb_input_capture_fire(int down);
 void pb_input_capture_present(void);
+void pb_input_latency_on_present(void);  /* egl_shim.c swap hook (guest eglSwapBuffers) */
+void pb_input_latency_summary(void);   /* PB_INPUT_LATENCY=1 gated; main.c */
+
+/* ---- gamepad (gamepad_macos.m, GameController.framework) ----------------
+ * Native counterpart of web/translated/gamepad_controls.mjs: same virtual
+ * contacts, radial deadzone and per-owner contact discipline. All of these
+ * are safe to call from any thread; main.c serialises on g_input_lock. */
+void pb_gamepad_init(void);          /* observers + optional synthetic test pad */
+void pb_gamepad_poll(void);          /* once per guest swap (latency hook) */
+void pb_gamepad_set_stick(double x, double y);  /* deadzoned; +x right, +y forward */
+void pb_gamepad_aim_axis(double dx, double dy); /* screen-px aim delta for this poll */
+void pb_gamepad_aim_axis_end(void);             /* right stick centred */
+void pb_gamepad_set_aim_button(int down);       /* LT/L1: pad-owned aim contact */
+void pb_gamepad_set_fire(int down);             /* RT/R1/A/X: pad-owned fire contact */
+void pb_gamepad_release_all(void);              /* disconnect: release pad-owned contacts only */
 
 /* ---- loader (elf_load.c) ----------------------------------------------- */
 int   pb_load(const char *path);

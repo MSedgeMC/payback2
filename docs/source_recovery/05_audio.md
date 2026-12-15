@@ -66,11 +66,11 @@ Guest playlist index n (settings+0x1c0, §7) maps in updater 0xee3f8 (and re-sel
 
 ### 6.2 Host behaviour
 
-- -2 and host-playlist 0: bundled file looping volume 1.0; re-request same/sibling while playing = no-op not restart (Java returns early same track).
+- Track -2 (bundled): bundled file looping at volume **1.0**; host-playlist 0 (same bundled file in the port): looping at volume **0.2** — per `PaybackActivity.java:2068-2077` (`if (i == -2) preferredMusicVol = 1.0f else preferredMusicVol = 0.2f`). Re-request same/sibling while playing = no restart/rewind (Java returns early same track), but `el.volume` updates immediately to the new track's volume.
 - < -2 (i.e. -3): stop — pause **and rewind 0**, clear desired/pending; guest `stopMusic()` same. (Background pause differs: no rewind, §9.)
-- -1 and other ≥0: unsupported here, never play, warn once per track, return false. Android semantics: -1 all device, ≥0 playlist, **volume 0.2**.
+- -1 and other ≥0 (except host 0): unsupported here, never play, warn once per track, return false. Android semantics: -1 all device, ≥0 playlist, **volume 0.2** (the Java else branch, `PaybackActivity.java:2068-2077`) — host playlist 0 is the supported ≥0 subset and takes that same 0.2.
 - Blocked `play()` (autoplay): recorded, retried only on next user gesture.
-- Host playlist synthesis: exactly 1 ("Payback music", id 1), permission-processed=true, updated=true exactly once (getter clears, one guest rebuild). Guest list: 3 entries × 0x18 `{char name[16]; int64 id}` [stop, all device, Payback music]. Permission denied ⇒ guest zeroes index — host must report granted. Boot alone: `stopMusic` once, `startMusic` never — nothing auto-starts. Real-input proof: OPTIONS 0→1→2, at 2 `loop=true volume=1 currentTime advancing`.
+- Host playlist synthesis: exactly 1 ("Payback music", id 1), permission-processed=true, updated=true exactly once (getter clears, one guest rebuild). Guest list: 3 entries × 0x18 `{char name[16]; int64 id}` [stop, all device, Payback music]. Permission denied ⇒ guest zeroes index — host must report granted. Boot alone: `stopMusic` once, `startMusic` never — nothing auto-starts. Real-input proof: OPTIONS 0→1→2, at 2 `loop=true volume=0.2 currentTime advancing` (host playlist 0 takes the Java playlist volume 0.2, not bundled -2's 1.0; `PaybackActivity.java:2068-2077`).
 
 ### 6.3 Open
 
@@ -81,10 +81,10 @@ Whether in-match ever selects -2/playlist unproven: bridge cells after entry sho
 | Field | Behaviour |
 |---|---|
 | settings+0x1c0 (base [0x38dad0]) | Playlist index 0/1/2 per §6.1; default 0 clean boot; persisted in settings save; zeroed on permission denial |
-| Java music volume | Bundled (-2/host 0): 1.0 loop. Device (-1/≥0): 0.2 |
+| Java music volume | Bundled -2: 1.0 loop. Playlists ≥0 incl. host playlist 0 ("Payback music", same bundled file in port): 0.2. Device all-songs -1: Java else-branch 0.2 (unsupported in port). Source: `PaybackActivity.java:2068-2077` |
 | Guest render gain | `out=0.75*temp` observed once — not yet a spec constant |
 | rec+0x20 | Hypothesis only (§3.1) — must not ship as known volume knob |
-| OPTIONS rows | Controls/Graphics/Camera/**Music playlist kind38 phrase2786**/Speed units. **No SFX/music/speech volume sliders found** in any searched source; no host volume fields beyond bridge 1.0 |
+| OPTIONS rows | Controls/Graphics/Camera/**Music playlist kind38 phrase2786**/Speed units. **No SFX/music/speech volume sliders found** in any searched source; no host volume fields beyond bridge per-track 1.0 (-2) / 0.2 (playlist ≥0 incl. host 0) |
 
 Requirement: expose exactly the playlist index; keep bridge gain independent of PCM gain until balance measured; invent no volume settings.
 

@@ -828,6 +828,10 @@ export function createSceneLibc(options = {}) {
     },
     srand(e) { randState = toNum(e.reg_read_i64(0)) || 1; return 0; },
     rand() { randState = (Math.imul(randState, 1103515245) + 12345) & 0x7fffffff; return randState; },
+    // Matches port/src/shims.c shim_dl_iterate_phdr (guest libc++abi unwinder
+    // at 0x37cbd0, called from 0x3756ec): report "no objects", which limits
+    // the unwind search and returns cleanly instead of failing unresolved.
+    dl_iterate_phdr() { return 0; },
 
     // ---- stdio ------------------------------------------------------------
     fopen(e) {

@@ -620,4 +620,10 @@ check('sync/fsync/fdatasync flush open files, return 0, respect detached handles
   assert.equal(call(lh, 'fclose', le, f2), 0);
 });
 
+check('dl_iterate_phdr returns 0 (no objects, native parity)', () => {
+  assert.equal(typeof handlers.dl_iterate_phdr, 'function');
+  assert.equal(call(handlers, 'dl_iterate_phdr', e, 0x1234, 0x5678), 0);
+  assert.equal(call(handlers, 'dl_iterate_phdr', e, 0, 0), 0);
+});
+
 console.log('validate_scene_libc: ALL CHECKS PASSED');

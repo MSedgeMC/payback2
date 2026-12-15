@@ -116,6 +116,7 @@ typedef struct {
     volatile int         pump_stop;
     pthread_t            pump_tid;
     int                  pump_running;
+    int                  summary_done; /* [sl] audio: contract line printed once */
 } sl_player;
 
 static void wav_close(sl_player *p);   /* defined with the CoreAudio sink */
@@ -278,14 +279,16 @@ static double sl_now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static void player_wav_atexit(void)
+/* Contract line asserted by port/tests/verify_native_audio.sh: the guest
+ * feeder must have been re-entered once per device completion, at the
+ * buffer cadence (4096 B @ 44100/16/2 = 23.22 ms -> ~43/s). Printed exactly
+ * once: pb_opensl_audio_shutdown() (from pb_graceful_exit before _exit,
+ * which skips atexit) and player_wav_atexit() (normal exit) share this
+ * guard, so neither path double-prints or double-closes. */
+static void audio_summary_once(sl_player *p)
 {
-    if (!g_wav_player) return;
-    sl_player *p = (sl_player *)g_wav_player;
-    wav_close(p);
-    /* Contract line asserted by port/tests/verify_native_audio.sh: the guest
-     * feeder must have been re-entered once per device completion, at the
-     * buffer cadence (4096 B @ 44100/16/2 = 23.22 ms -> ~43/s). */
+    if (!p || p->summary_done) return;
+    p->summary_done = 1;
     double span = p->t_last - p->t_first;
     const char *mode = p->audio_mode == MODE_DEVICE ? "device" :
                        p->audio_mode == MODE_TIMER  ? "timer"  : "none";
@@ -293,6 +296,14 @@ static void player_wav_atexit(void)
            "device=%s span=%.3fs rate=%.2f/s\n",
            (unsigned long)p->bq_count, p->cb_fired, p->buf_dropped,
            p->bytes_played, mode, span, span > 0.05 ? (double)p->cb_fired / span : 0.0);
+}
+
+static void player_wav_atexit(void)
+{
+    if (!g_wav_player) return;
+    sl_player *p = (sl_player *)g_wav_player;
+    if (p->wav) wav_close(p);
+    audio_summary_once(p);
 }
 
 static SLuint32 eng_CreateAudioPlayer(void *self, void **pPlayer, void *src,
@@ -412,7 +423,7 @@ static void wav_close(sl_player *p)
     if (!p->wav) return;
     unsigned char b[4];
     long end = ftell(p->wav);
-    if (end > 44) {
+    if (end >= 44) {  /* also patch a header-only capture (data size 0) */
         unsigned data = (unsigned)(end - 44);
         wav_put32(b, 36u + data);
         fseek(p->wav, 4, SEEK_SET); fwrite(b, 1, 4, p->wav);
@@ -637,12 +648,21 @@ void pb_opensl_audio_shutdown(void)
     sl_player *p = g_audio_player;
     if (!p) return;
     p->pump_stop = 1;
+    /* Join the timer pump before closing the WAV: it re-enters the guest
+     * feeder (which wav_write()s) on our thread, so it must be parked first
+     * or a late block could write after wav_close. Bounded by one block
+     * cadence (~23 ms); never from the pump thread itself. */
+    if (p->pump_running && !pthread_equal(pthread_self(), p->pump_tid)) {
+        pthread_join(p->pump_tid, NULL);
+        p->pump_running = 0;
+    }
     if (p->aq) {
         AudioQueueStop(p->aq, 1);
         AudioQueueDispose(p->aq, 1);
         p->aq = NULL;
     }
-    if (p->wav) wav_close(p);
+    if (p->wav) wav_close(p);  /* patches RIFF/data sizes, fflush+fclose */
+    audio_summary_once(p);
 }
 
 static SLuint32 play_SetPlayState(void *self, SLuint32 st)

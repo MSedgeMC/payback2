@@ -1969,6 +1969,7 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay dpy, EGLSurface s)
     present_surface(s);          /* read the freshly-rendered back buffer FIRST */
     framesum_dump();
     EGLBoolean ok = r_SwapBuffers ? r_SwapBuffers(dpy, s) : EGL_TRUE;
+    pb_input_latency_on_present();   /* I1: settle pending input samples */
     pb_prot_refresh();
     return ok;
 }

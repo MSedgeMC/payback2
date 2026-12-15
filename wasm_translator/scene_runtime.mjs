@@ -1850,13 +1850,21 @@ export async function createSceneRuntime(opts = {}) {
 
   /** Create/resume the AudioContext.  The page calls this from the first
    *  pointerdown/keydown; without a gesture the ring still records PCM. */
-  function resumeAudio() {
+  function resumeAudio(opts) {
+    const fromGesture = !!(opts && opts.fromGesture);
     // A real user gesture also unlocks the music element (autoplay policy).
-    music.gesture();
+    // Explicit { fromGesture: false } (visibility return) must NOT attempt
+    // element play() without activation: pending music stays
+    // pending-gesture for the next real gesture (music_bridge model).
+    // The no-arg legacy form preserves the pre-Wave-15 caller contract
+    // (test_music_bridge drives resumeAudio() as its gesture entry point);
+    // the sink below still defaults to NOT-from-gesture, so a bare legacy
+    // call can never wedge ctx.resume() in Chromium.
+    if (fromGesture || opts == null) music.gesture();
     if (!audioEnabled) return Promise.resolve(false);
     const sink = audio.sink || ensureAudioSink(opensl?.queueState?.()?.format);
     if (!sink) return Promise.resolve(false);
-    return Promise.resolve(sink.resume()).catch(() => false).finally(() => {
+    return Promise.resolve(sink.resume({ fromGesture })).catch(() => false).finally(() => {
       refreshAudioTelemetry();
     });
   }

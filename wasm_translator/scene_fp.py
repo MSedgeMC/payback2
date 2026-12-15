@@ -314,7 +314,7 @@ fmov fabs fneg fsqrt fadd fsub fmul fdiv fmax fmin fmaxnm fminnm fmulx fabd
 fmadd fmsub fnmadd fnmsub fnmul fcmp fcmpe fccmp fccmpe fcsel fcvt fcvtas fcvtau
 fcvtms fcvtmu fcvtps fcvtpu fcvtzs fcvtzu scvtf ucvtf
 faddp fmaxp fminp fmaxnmp fminnmp fmaxv fminv fmaxnmv fminnmv faddv
-frintn frintp frintm frintz
+frintn frintp frintm frintz frintx
 movi mvni dup ins umov smov
 ld1 st1 ld1r ld2 ld2r ld3 ld3r ld4 ld4r st2 st3 st4
 ushr sshr shl ushl sshl usra ssra uqshl sqshl sqshlu uqrshl sqrshl urshr srshr ursra srsra
@@ -1194,7 +1194,8 @@ def _vec_widen_shift(ins, ops, out):
     letter, count, full = _layout(dst)
     m = ins.mnemonic
     high = m.endswith("2")
-    unsigned = m.startswith("u")
+    # SHLL is the pre-UAL alias of USHLL: source lanes are zero-extended.
+    unsigned = m.startswith("u") or m in ("shll", "shll2")
     tbl = EXTEND_LOW_U if unsigned else EXTEND_LOW_S
     if letter not in tbl:
         raise NotImplementedError("scene_fp: widen %s on %s" % (m, letter))
@@ -1250,7 +1251,8 @@ def _vec_narrow(ins, ops, out):
         raise NotImplementedError("scene_fp: vector narrow " + ins.op_str)
     op = m.removesuffix("2")
     mode = {"xtn": "trunc", "shrn": "trunc", "rshrn": "round", "sqxtn": "sat_s", "uqxtn": "sat_u",
-            "sqxtun": "sat_s_to_u", "sqshrun": "sat_s_to_u", "sqrshrn": "sat_s"}[op]
+            "sqxtun": "sat_s_to_u", "sqshrun": "sat_s_to_u", "sqshrn": "sat_s",
+            "sqrshrn": "sat_s"}[op]
     src = T.vget(_vreg(source))
     if len(ops) == 3:
         shift = int(ops[2][1:], 0)
@@ -1269,26 +1271,192 @@ def _vec_narrow(ins, ops, out):
     out += T.vset(_vreg(dst))
 
 
+def _lane_extract(reg_tok, letter, idx, unsigned):
+    ex = EXTRACT_S[letter] if (not unsigned and letter in EXTRACT_S) else EXTRACT[letter]
+    return T.vget(_vreg(reg_tok)) + T.vop(ex, bytes([idx]))
+
+
+def _extend_lane(code, sl, dl, unsigned):
+    # b/h lanes arrive in i32 (extract sign/zero-extends); s lanes extend
+    # i32 -> i64 only for a .2d destination.
+    if dl == "d":
+        return code + bytes([I64_EXT_U32 if unsigned else I64_EXT_S32])
+    return code
+
+
 def _vec_widen_mul(ins, ops, out):
+    """U/S MULL, MLAL, MLSL (and '2' high-half forms), vector or by-lane.
+
+    Vector .4s/.8h destinations use the Wasm extmul opcodes.  A .2d
+    destination has no extmul opcode (i64x2 has no widening multiply), and
+    by-lane forms have no vector source, so both go through per-lane
+    extract/extend/mul/pack scalar code -- the live speech-crash census is
+    dominated by exactly those .2d and by-lane shapes (0x2b6ac0 smull .2d).
+    """
     dst = ops[0]
-    letter, _, full = _layout(dst)
+    dl, dcount, full = _layout(dst)
     m = ins.mnemonic
     high = m.endswith("2")
     unsigned = m.startswith("u")
     add = "mlal" in m
     sub = "mlsl" in m
-    tbl = EXTMUL_LOW_U if unsigned else EXTMUL_LOW_S
-    if letter not in tbl:
-        raise NotImplementedError("scene_fp: widen multiply %s on %s" % (m, letter))
-    if len(ops) > 2 and _is_vec(ops[2]) and _RE_LANE.search(ops[2]):
-        raise NotImplementedError("scene_fp: widen multiply by lane " + ins.op_str)
-    sh_code = tbl[letter] + (1 if high else 0)
-    code = (T.vget(_vreg(ops[1])) + T.vget(_vreg(ops[2])) + T.vop(sh_code))
-    if add:
-        code = T.vget(_vreg(dst)) + code + T.vop(ADD[letter])
-    elif sub:
-        code = T.vget(_vreg(dst)) + code + T.vop(SUB[letter])
-    out += code
+    sl_map = {"h": "b", "s": "h", "d": "s"}
+    if dl not in sl_map:
+        raise NotImplementedError("scene_fp: widen multiply %s on %s" % (m, dl))
+    sl = sl_map[dl]
+    by_lane = bool(_RE_LANE.search(ops[2]))
+    if dl != "d" and not by_lane:
+        tbl = EXTMUL_LOW_U if unsigned else EXTMUL_LOW_S
+        if dl not in tbl:
+            raise NotImplementedError("scene_fp: widen multiply %s on %s" % (m, dl))
+        sh_code = tbl[dl] + (1 if high else 0)
+        code = (T.vget(_vreg(ops[1])) + T.vget(_vreg(ops[2])) + T.vop(sh_code))
+        if add:
+            code = T.vget(_vreg(dst)) + code + T.vop(ADD[dl])
+        elif sub:
+            code = T.vget(_vreg(dst)) + code + T.vop(SUB[dl])
+        out += code
+        _masked(out, full)
+        out += T.vset(_vreg(dst))
+        return
+    wide = dl == "d"
+    mul_op = bytes([0x7e if wide else 0x6c])
+    acc_op = bytes([0x7c if wide else 0x6a]) if add else bytes([0x7d if wide else 0x6b])
+    if by_lane:
+        bl_m = re.search(r"\.([bhsd])\[", ops[2])
+        if not bl_m:
+            raise NotImplementedError("scene_fp: widen multiply by lane " + ins.op_str)
+        bl = bl_m.group(1)
+        bl_idx = _lane(ops[2])
+    off = dcount if high else 0
+    result = T.vget(_vreg(dst)) if (add or sub) else _zero_vec()
+    for i in range(dcount):
+        a = _extend_lane(_lane_extract(ops[1], sl, off + i, unsigned), sl, dl, unsigned)
+        if by_lane:
+            b = _extend_lane(_lane_extract(ops[2], bl, bl_idx, unsigned), bl, dl, unsigned)
+        else:
+            b = _extend_lane(_lane_extract(ops[2], sl, off + i, unsigned), sl, dl, unsigned)
+        prod = a + b + mul_op
+        if add or sub:
+            prod = _lane_extract(dst, dl, i, True) + prod + acc_op
+        result += prod + T.vop(REPLACE[dl], bytes([i]))
+    out += result
+    _masked(out, full)
+    out += T.vset(_vreg(dst))
+
+
+def _vec_narrow_addsub(ins, ops, out):
+    """ADDHN/SUBHN truncate the high half of the sum/difference; RADDHN
+    rounds: ((a+b) + 1<<(srcbits-1)) >> srcbits.  The '2' forms write the
+    destination high half and preserve the low half.  A .2d source has no
+    Wasm narrow opcode, so those results are built per-lane in i64. """
+    dst = ops[0]
+    dl, dcount, full = _layout(dst)
+    if dl not in ("b", "h", "s"):
+        raise NotImplementedError("scene_fp: narrow add/sub dest " + ins.op_str)
+    sl = {"b": "h", "h": "s", "s": "d"}[dl]
+    m = ins.mnemonic
+    high = m.endswith("2")
+    rounding = m.startswith("raddhn")
+    is_sub = m.startswith("subhn")
+    if sl == "d":
+        result = T.vget(_vreg(dst)) if high else _zero_vec()
+        for i in range(2):
+            a = _lane_extract(ops[1], "d", i, True)
+            b = _lane_extract(ops[2], "d", i, True)
+            tot = a + b + bytes([0x7d if is_sub else 0x7c])
+            if rounding:
+                tot += T.i64const(1 << 31) + bytes([0x7c])
+            val = tot + T.i64const(32) + bytes([0x88, I32_WRAP])
+            result += val + T.vop(REPLACE["s"], bytes([i + 2 if high else i]))
+        out += result
+    else:
+        tot = (T.vget(_vreg(ops[1])) + T.vget(_vreg(ops[2])) +
+               T.vop(SUB[sl] if is_sub else ADD[sl]))
+        ess, esd = LANE_BITS[sl] // 8, LANE_BITS[dl] // 8
+        if rounding:
+            # RADDHN: ((a+b) + 1<<(dbits-1)) >> dbits (2^31/32 for .2d->.2s,
+            # verified natively for .4s->.8h at 0x18f70: sum 0x1234d678
+            # rounds to 0x1235, i.e. const 2^15 shift 16, not 2^31/32).
+            db = LANE_BITS[dl]
+            tot += _vconst16(_splat_bytes(sl, 1 << (db - 1), False)) + T.vop(ADD[sl])
+            tot = (_right_shift(tot, sl, db - 1, False) + T.i32const(1) +
+                   T.vop(SHR_U[sl]))
+            # Result lanes now hold the narrowed values in their low bits.
+            idx = [lane * ess + b for lane in range(16 // ess) for b in range(esd)]
+        else:
+            idx = [lane * ess + esd + b for lane in range(16 // ess) for b in range(esd)]
+        idx += [16 + i for i in range(16 - len(idx))]
+        narrowed = tot + _zero_vec() + T.vop(V_SHUFFLE, bytes(idx))
+        if high:
+            out += (T.vget(_vreg(dst)) + narrowed +
+                    T.vop(V_SHUFFLE, bytes(list(range(8)) + [16 + i for i in range(8)])))
+        else:
+            out += narrowed
+    _masked(out, full)
+    out += T.vset(_vreg(dst))
+
+
+def _vec_shift_insert(ins, ops, out):
+    """SRI / SLI shift-and-insert (formulas verified natively).
+    SRI (0x2f4e88): keep the top shift bits of the old lane, Vn >> shift
+    fills the low bits.  SLI: keep the low (esize-shift) bits of the old
+    lane, Vn << shift fills the high bits. """
+    dst = ops[0]
+    letter, _, full = _layout(dst)
+    bits = LANE_BITS[letter]
+    if len(ops) < 3 or not ops[2].startswith("#"):
+        raise NotImplementedError("scene_fp: shift-insert form " + ins.op_str)
+    shift = int(ops[2][1:], 0)
+    if not 0 < shift < bits:
+        raise NotImplementedError("scene_fp: shift-insert shift " + ins.op_str)
+    old = T.vget(_vreg(dst))
+    src = T.vget(_vreg(ops[1]))
+    if ins.mnemonic == "sri":
+        keep = ((1 << bits) - 1) ^ ((1 << (bits - shift)) - 1)
+        val = (old + _vconst16(_splat_bytes(letter, keep, False)) + T.vop(V_AND) +
+               src + T.i32const(shift) + T.vop(SHR_U[letter]) + T.vop(V_OR))
+    else:
+        keep = (1 << (bits - shift)) - 1
+        val = (old + _vconst16(_splat_bytes(letter, keep, False)) + T.vop(V_AND) +
+               src + T.i32const(shift) + T.vop(SHL[letter]) + T.vop(V_OR))
+    out += val
+    _masked(out, full)
+    out += T.vset(_vreg(dst))
+
+
+def _vec_clz(ins, ops, out):
+    """Vector CLZ on .2s/.4s lanes: per-lane scalar i32.clz."""
+    dst = ops[0]
+    letter, count, full = _layout(dst)
+    if letter not in ("s", "d"):
+        raise NotImplementedError("scene_fp: vector clz on " + letter)
+    clz = 0x67 if letter == "s" else 0x79
+    result = _zero_vec()
+    for lane in range(count):
+        v = _lane_extract(ops[1], letter, lane, True) + bytes([clz])
+        result += v + T.vop(REPLACE[letter], bytes([lane]))
+    out += result
+    _masked(out, full)
+    out += T.vset(_vreg(dst))
+
+
+def _uhsub(ins, ops, out):
+    """UHSUB: ((a - b) >> 1) arithmetic on zero-widened lanes, truncated
+    back to lane width (0x2e5fac: (10,20)->fb, (250,10)->78 for .16b).
+    Lanes are widened to i64 so the difference is exact.  A .2d form never
+    occurs in the binary and would need i128. """
+    dst = ops[0]
+    letter, count, full = _layout(dst)
+    if letter == "d":
+        raise NotImplementedError("scene_fp: uhsub on d " + ins.op_str)
+    result = _zero_vec()
+    for lane in range(count):
+        a = _lane_extract(ops[1], letter, lane, True) + bytes([I64_EXT_U32])
+        b = _lane_extract(ops[2], letter, lane, True) + bytes([I64_EXT_U32])
+        v = a + b + bytes([0x7d]) + T.i64const(1) + bytes([0x87, I32_WRAP])
+        result += v + T.vop(REPLACE[letter], bytes([lane]))
+    out += result
     _masked(out, full)
     out += T.vset(_vreg(dst))
 
@@ -1448,8 +1616,11 @@ def _sqdmulh(ins, ops, out):
         a = T.vget(_vreg(ops[1])) + T.vop(extract, bytes([lane]))
         b_index = lane_index if by_lane else lane
         b = T.vget(_vreg(ops[2])) + T.vop(extract, bytes([b_index]))
-        shifted = (a + bytes([I64_EXT_S32]) + b + bytes([I64_EXT_S32, 0x7e]) +
-                   T.i64const(shift) + bytes([0x87]))     # i64.mul, shr_s
+        prod = a + bytes([I64_EXT_S32]) + b + bytes([I64_EXT_S32, 0x7e])  # i64.mul
+        if ins.mnemonic.startswith("sqrdmulh"):
+            # Rounding: ((2p) + 2^(bits-1)) >> bits == (p + 2^(bits-2)) >> (bits-1).
+            prod += T.i64const(1 << (bits - 2)) + bytes([0x7c])
+        shifted = prod + T.i64const(shift) + bytes([0x87])     # shr_s
         # clamp high then low (plain select: true, false, cond)
         over = shifted + T.i64const(hi) + bytes([0x55])   # i64.gt_s
         clamped = (T.i64const(hi) + shifted + over + bytes([0x1b]))
@@ -1643,10 +1814,12 @@ def _fabd(ins, ops, out):
 
 def _frint(ins, ops, out):
     """FRINT scalar/vector rounding mode aliases."""
-    # Only the exact, FPCR-independent modes are covered.  FRINTA is
-    # ties-away (WASM nearest is ties-even); FRINTI/FRINTX depend on FPCR.
+    # Only the exact modes are covered.  FRINTA is ties-away (WASM nearest
+    # is ties-even).  FRINTX takes its rounding mode from FPCR; this ABI
+    # always runs with the reset-default FPCR.RM = RN (ties to even), which
+    # is exactly Wasm nearest.
     mode = {"frintn": "nearest", "frintp": "ceil", "frintm": "floor",
-            "frintz": "trunc"}[ins.mnemonic]
+            "frintz": "trunc", "frintx": "nearest"}[ins.mnemonic]
     dst = ops[0]
     if _is_vec(dst):
         letter, _, full = _layout(dst)
@@ -1744,8 +1917,8 @@ def _horizontal(ins, ops, out):
         out += (_set_d(dr, val) if dl == "d" else _set_s(dr, val))
         return
 
-    val_is_i64 = m in ("addv", "uaddv")
-    if m in ("addv", "uaddv"):
+    val_is_i64 = m in ("addv", "uaddv", "uaddlv")
+    if m in ("addv", "uaddv", "uaddlv"):
         # Integer sum: lanes are zero-extended, accumulate as i64, truncate.
         val = T.i64const(0)
         for i in range(count):
@@ -2189,6 +2362,17 @@ _HANDLERS = {
     "umlal": _vec_widen_mul, "smlal": _vec_widen_mul,
     "umlal2": _vec_widen_mul, "smlal2": _vec_widen_mul,
     "umlsl": _vec_widen_mul, "smlsl": _vec_widen_mul,
+    "umlsl2": _vec_widen_mul, "smlsl2": _vec_widen_mul,
+    **{k: _vec_narrow_addsub for k in ("addhn", "addhn2", "subhn", "subhn2",
+                                       "raddhn", "raddhn2")},
+    "sri": _vec_shift_insert, "sli": _vec_shift_insert,
+    "sqshrn": _vec_narrow, "sqshrn2": _vec_narrow,
+    "shll": _vec_widen_shift, "shll2": _vec_widen_shift,
+    "sqrdmulh": _sqdmulh,
+    "uhsub": _uhsub,
+    "clz": _vec_clz,
+    "uaddlv": _horizontal,
+    "frintx": _frint,
     "uzp1": _shuffle_pair, "uzp2": _shuffle_pair,
     "zip1": _shuffle_pair, "zip2": _shuffle_pair,
     "trn1": _shuffle_pair, "trn2": _shuffle_pair,
@@ -2257,8 +2441,9 @@ _HANDLERS = {
 #   * Structure loads/stores with more than one lane/register (ld1 {v0.4s,...},
 #     st1/st2/st3/st4 structure forms); single-lane ld1/st1 ARE supported.
 #   * Vector fcvtzs/fcvtzu/scvtf/ucvtf on .2d (no i64x2<->f64x2 convert opcode).
-#   * Widening multiply (umull/smull/umlal/smlal/...) with .2d destination or
-#     by-lane (indexed) source; narrowing high-half xtn2/sqxtn2/uqxtn2.
+#   * Narrowing high-half xtn2/sqxtn2/uqxtn2 without a shift.  Widening
+#     multiply .2d/by-lane forms and addhn/subhn/raddhn/sri/sli/sqshrn/
+#     shll/sqrdmulh/uhsub/vector-clz/uaddlv/frintx ARE covered.
 #   * Register-shift forms of uqshl/sqshl/uqrshl/sqrshl; saturating add/sub
 #     on .4s; pmull/crypto/dot-product; scalar FCVT* variants with #fbits on
 #     d sources (rare).

@@ -34,10 +34,25 @@
 #      Window-close auto-save shares this exit path (window.m
 #      windowWillClose -> terminate -> pb_window_run returns -> flush)
 #      but cannot be exercised here: this gate never opens a window.
+#   8. Named UI-edited setting round-trip + cryptographic checksum gate
+#      (boots 9-11): every save written in cases 1-8 above (and 9-11)
+#      must pass the exact v47 header checksum (key K at libpayback2.so
+#      offset 0x73d98; P[i]=save[8+i]^K[(0x2710+i)&0x7fff]; header
+#      LE32[4..8]=sum((P[i]^K[i&0x7fff])<<(8*(i&3))) mod 2^32, as in
+#      wasm_translator/test_scene_save_roundtrip.mjs). Boot 9 (clean,
+#      no taps) decrypts to playlist index P[0x40]==0 (OPTIONS -> Music
+#      = NONE); boot 10 taps OPTIONS -> Music -> "Payback music" (exact
+#      PB_TAP coords from verify_native_music.sh), SIGTERM-flushes, and
+#      decrypts to P[0x40]==2 (u32 at P[0x40..0x43]) with valid checksum;
+#      boot 11 (same PB_DATA_DIR, no taps) reloads and re-saves with
+#      P[0x40] still ==2, i.e. the named setting survived reload.
 #
 # Limitation: SIGKILL cannot be handled by design; case 7's mutation is
-# unnamed (see above). Cases 1-3 prove write / reload / repeated-save /
-# corrupt-recovery of the engine's own serializer output.
+# unnamed (see above) but case 8 proves the named Music playlist index.
+# The real visible-window close (vs the shared terminate->flush path
+# exercised here headlessly via SIGTERM/PB_SAVE_STATE) remains a manual
+# residual: this gate never opens a window. Cases 1-3 prove write /
+# reload / repeated-save / corrupt-recovery of the serializer output.
 #
 # Usage: PB_HEADLESS=1 port/tests/verify_native_save.sh   (exit 0 = pass)
 set -uo pipefail
@@ -70,23 +85,68 @@ run_case() {
 }
 
 check_files() {
-    python3 - "$1" "$2" "$EXPECTED" <<'PY' || fail "$2: save files missing/wrong size/not identical"
-import pathlib, sys
+    python3 - "$1" "$2" "$EXPECTED" "$ROOT/web/engine/libpayback2.so" <<'PY' || fail "$2: save files missing/wrong size/not identical/not valid v47 checksum"
+import pathlib, struct, sys
 data, label, exp = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+so = pathlib.Path(sys.argv[4]).read_bytes()
+KEY = so[0x73d98:0x73d98 + 0x8000]
+assert len(KEY) == 0x8000, "32 KiB save key truncated in libpayback2.so"
+def check_v47(name, blob):
+    if len(blob) != exp:
+        sys.exit(f"SAVE-FAIL: {label}: {name} is {len(blob)} bytes, expected {exp}")
+    ver, hdr = struct.unpack_from("<II", blob, 0)
+    if ver != 47:
+        sys.exit(f"SAVE-FAIL: {label}: {name} version {ver}, expected 47")
+    plain = bytes(blob[8 + i] ^ KEY[(0x2710 + i) & 0x7fff] for i in range(len(blob) - 8))
+    calc = 0
+    for i, byte in enumerate(plain):
+        calc = (calc + (((byte ^ KEY[i & 0x7fff]) << (8 * (i & 3))) & 0xffffffff)) & 0xffffffff
+    if hdr != calc:
+        sys.exit(f"SAVE-FAIL: {label}: {name} v47 checksum header {hdr:08x} != calc {calc:08x}")
+    return plain
 files = data / "files"
+blobs = {}
 for name in ("Payback.ini", "Backup.sav"):
     p = files / name
     if not p.is_file():
         sys.exit(f"SAVE-FAIL: {label}: missing {p}")
-    sz = p.stat().st_size
-    if sz != exp:
-        sys.exit(f"SAVE-FAIL: {label}: {name} is {sz} bytes, expected {exp}")
-ini = (files / "Payback.ini").read_bytes()
-sav = (files / "Backup.sav").read_bytes()
+    blobs[name] = p.read_bytes()
+    check_v47(name, blobs[name])
+ini, sav = blobs["Payback.ini"], blobs["Backup.sav"]
 if ini != sav:
     ndiff = sum(x != y for x, y in zip(ini, sav))
     sys.exit(f"SAVE-FAIL: {label}: Payback.ini and Backup.sav differ in {ndiff} bytes")
-print(f"PASS files[{label}]: Payback.ini and Backup.sav both {exp} bytes, byte-identical")
+print(f"PASS files[{label}]: Payback.ini and Backup.sav both {exp} bytes, byte-identical, v47 header checksum valid")
+PY
+}
+
+# Named-setting check: decrypt with the 0x73d98 key and assert the
+# OPTIONS -> Music playlist index (u32 P[0x40..0x43]) by name/value.
+# $1 label, $2 data dir, $3 expected u32. Re-verifies checksum too.
+check_named_playlist() {
+    python3 - "$1" "$2" "$3" "$ROOT/web/engine/libpayback2.so" <<'PY' || fail "$1: named Music playlist index P[0x40] mismatch or bad checksum"
+import pathlib, struct, sys
+label, data, exp = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
+so = pathlib.Path(sys.argv[4]).read_bytes()
+KEY = so[0x73d98:0x73d98 + 0x8000]
+names = {0: "NONE", 1: "ALL (device songs)", 2: '"Payback music"'}
+for name in ("Backup.sav", "Payback.ini"):
+    blob = (data / "files" / name).read_bytes()
+    ver, hdr = struct.unpack_from("<II", blob, 0)
+    plain = bytes(blob[8 + i] ^ KEY[(0x2710 + i) & 0x7fff] for i in range(len(blob) - 8))
+    calc = 0
+    for i, byte in enumerate(plain):
+        calc = (calc + (((byte ^ KEY[i & 0x7fff]) << (8 * (i & 3))) & 0xffffffff)) & 0xffffffff
+    idx = struct.unpack_from("<I", plain, 0x40)[0]
+    printable = names.get(idx, f"unknown({idx})")
+    print(f"named[{label}]: {name} ver={ver} checksum={hdr:08x}=={calc:08x} P[0x40]u32={idx} ({printable})")
+    if ver != 47 or hdr != calc:
+        sys.exit(f"SAVE-FAIL: {label}: {name} bad v47 version/checksum")
+    if idx != exp:
+        sys.exit(f"SAVE-FAIL: {label}: {name} Music playlist P[0x40]={idx} ({printable}), expected {exp} ({names.get(exp, exp)})")
+    if plain[0x41:0x44] != b"\x00\x00\x00":
+        sys.exit(f"SAVE-FAIL: {label}: {name} P[0x41..0x43] not zero: {plain[0x40:0x44].hex()}")
+print(f"PASS named-playlist[{label}]: OPTIONS Music P[0x40]=={exp} ({names.get(exp, exp)}) in both files, v47 checksum valid")
 PY
 }
 
@@ -262,4 +322,57 @@ if d_rel >= 40:
 print("PASS tap-mutation[boot7->boot8]: UI-tap state persisted through SIGTERM save + reload + resave")
 PY
 
-printf '\nNATIVE-SAVE PASS: clean write -> reload+repeated save -> corrupt recovery -> SIGTERM/SIGINT auto-save -> PB_SAVE_STATE=0 opt-out -> UI-tap mutation survives reload (headless)\n'
+say "boot 9: named setting clean baseline (no taps) decrypts to Music=NONE P[0x40]==0"
+DATA9="$WORK/data-named"
+run_case boot9 "$DATA9" "$WORK/boot9.log" || fail "boot9 did not exit 0"
+check_no_crash "$WORK/boot9.log" boot9
+check_files "$DATA9" boot9
+check_save_log "$WORK/boot9.log" boot9
+check_named_playlist boot9-clean "$DATA9" 0
+
+say "boot 10: tap OPTIONS -> Music -> Payback music (verify_native_music.sh coords), SIGTERM flush -> P[0x40]==2"
+env -i PATH="$PATH" HOME="$HOME" \
+    PB_HEADLESS=1 PB_TRACE_FILE=1 PB_INPUT_LOG=1 PB_MUSIC_HEADLESS_MUTE=1 \
+    PB_ASSETS="$ROOT/web/assets" PB_DATA_DIR="$DATA9" PB_HOLD=40 \
+    PB_TAP="6:960:540,9:1660:340,12:1860:475,13:1860:475" \
+    "$PORT/pbnative" "$ROOT/web/engine/libpayback2.so" engine >"$WORK/boot10.log" 2>&1 &
+NAMED_PID=$!
+for i in $(seq 1 120); do
+    grep -q '\[music\] startMusic track=0 target_volume=0.20' "$WORK/boot10.log" 2>/dev/null && break
+    kill -0 $NAMED_PID 2>/dev/null || break
+    sleep 0.5
+done
+if ! grep -q '\[music\] startMusic track=0 target_volume=0.20' "$WORK/boot10.log"; then
+    kill -KILL $NAMED_PID 2>/dev/null
+    fail "boot10: OPTIONS->Music taps never started host playlist track 0"
+fi
+sleep 2
+kill -TERM $NAMED_PID
+wait $NAMED_PID; NAMED_RC=$?
+[ $NAMED_RC -eq 143 ] || fail "boot10: exit $NAMED_RC, expected 143 (SIGTERM flush)"
+check_no_crash "$WORK/boot10.log" boot10
+grep -q '\[music\] host playlist synthesized: count=1 name="Payback music"' "$WORK/boot10.log" || fail "boot10: host playlist not synthesised"
+grep -q '\[music\] WARNING unsupported track -1 ' "$WORK/boot10.log" || fail "boot10: first Music click did not cycle NONE -> ALL (track -1)"
+grep -q '\[music\] startMusic track=0 target_volume=0.20 .*muted=1 playing=1' "$WORK/boot10.log" || fail "boot10: did not select Payback music track 0 at 0.20 muted playing"
+check_files "$DATA9" boot10
+check_save_log "$WORK/boot10.log" boot10
+check_named_playlist boot10-tapped "$DATA9" 2
+echo "PASS named-tap[boot10]: OPTIONS -> Music -> Payback music taps set decrypted P[0x40]=2 (was 0 in boot9)"
+
+say "boot 11: reload named setting with no taps (same PB_DATA_DIR) -> P[0x40] stays 2"
+run_case boot11 "$DATA9" "$WORK/boot11.log" || fail "boot11 did not exit 0"
+check_no_crash "$WORK/boot11.log" boot11
+check_files "$DATA9" boot11
+check_save_log "$WORK/boot11.log" boot11
+python3 - "$WORK/boot11.log" <<'PY' || fail "boot11: existing Backup.sav was not successfully opened for reading"
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+hits = re.findall(r'fopen\("[^"]*/Backup\.sav", "rb"\) -> (0x[0-9a-fA-F]+)', text)
+if not hits or all(h.lower() == "0x0" for h in hits):
+    sys.exit("SAVE-FAIL: boot11: no successful fopen rb for existing Backup.sav")
+print(f"PASS restore[boot11]: existing Backup.sav opened rb -> {hits[0]}")
+PY
+check_named_playlist boot11-reload "$DATA9" 2
+echo "PASS named-roundtrip[boot9->boot10->boot11]: Music P[0x40] 0 (NONE) -> 2 (Payback music) -> 2 after no-tap reload+resave"
+
+printf '\nNATIVE-SAVE PASS: clean write -> reload+repeated save -> corrupt recovery -> SIGTERM/SIGINT auto-save -> PB_SAVE_STATE=0 opt-out -> UI-tap mutation survives reload -> named Music P[0x40] 0->2->2 with v47 checksum gate on every save (headless; real visible-window close remains manual residual)\n'

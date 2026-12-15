@@ -3,11 +3,13 @@
  * The engine reaches the Android activity's music player through JNI
  * CallVoidMethod (measured at img+0xe6a9c: env vtable slot 62):
  *   ANDROID_startMusic(int)  and  ANDROID_stopMusic()
- * The Java implementation (jadx PaybackActivity.java) plays the bundled
- * res/raw/music.m4a looping at volume 1.0 for track -2, all device songs for
- * -1, and a device playlist for track >= 0 (volume 0.2).  The browser port
- * ships only the bundled track: -2 and the single host playlist at Java index
- * 0 both play it, while -1 and other >= 0 indices are unsupported here and are
+ * The Java implementation (jadx PaybackActivity.java:2068-2077) plays the
+ * bundled res/raw/music.m4a looping at preferredMusicVol 1.0 for track -2
+ * (MUSIC_TRACK_BUNDLED), all device songs for -1, and a device playlist for
+ * track >= 0 at 0.2 -- including Java index 0, the single host playlist
+ * ("Payback music").  The browser port ships only the bundled track: -2 and
+ * host playlist 0 both play it, but at their distinct Java volumes (1.0 vs
+ * 0.2), while -1 and other >= 0 indices are unsupported here and are
  * reported instead of being silently dropped.
  *
  * The bridge owns one HTMLAudioElement, created lazily.  Browsers only allow
@@ -36,6 +38,23 @@ export const MUSIC_TRACK_BUNDLED = -2;
 export const MUSIC_TRACK_DEVICE_ALL = -1;
 /** Java playlist index of the single host playlist the port exposes. */
 export const MUSIC_TRACK_HOST_PLAYLIST = 0;
+/** PaybackActivity.startMusic (jadx PaybackActivity.java:2068-2077):
+ *  track -2 (bundled) -> preferredMusicVol 1.0. */
+export const MUSIC_VOLUME_BUNDLED = 1.0;
+/** PaybackActivity.startMusic (jadx PaybackActivity.java:2068-2077):
+ *  every else branch, i.e. playlists >= 0 incl. host playlist 0 -> 0.2. */
+export const MUSIC_VOLUME_PLAYLIST = 0.2;
+
+/** Target volume for a Java track per PaybackActivity.java:2068-2077:
+ *  1.0 for MUSIC_TRACK_BUNDLED (-2), 0.2 for playlists >= 0 (incl. host
+ *  playlist 0), null for tracks with no bundled-file volume (-1, < -2). */
+export function volumeForTrack(track) {
+  const t = Number(track);
+  if (t === MUSIC_TRACK_BUNDLED) return MUSIC_VOLUME_BUNDLED;
+  if (Number.isFinite(t) && t >= 0) return MUSIC_VOLUME_PLAYLIST;
+  return null;
+}
+
 /** Guest tracks that all resolve to the bundled res/raw/music.m4a file. */
 const BUNDLED_TRACKS = new Set([MUSIC_TRACK_BUNDLED, MUSIC_TRACK_HOST_PLAYLIST]);
 
@@ -77,6 +96,16 @@ export function createMusicBridge({
     try { onWarn?.(message); } catch { /* a sink must never break playback */ }
   }
 
+  /** Apply a track's Java volume to the element (no-op before it exists;
+   *  ensureElement()/tryPlay() re-apply on creation/retry/resume). */
+  function applyVolume(track) {
+    const v = volumeForTrack(track);
+    if (el && v !== null) {
+      try { el.volume = v; } catch { /* immutable in a fake */ }
+    }
+    return v;
+  }
+
   function ensureElement() {
     if (el || !factory) return el;
     try {
@@ -88,9 +117,12 @@ export function createMusicBridge({
       return null;
     }
     if (el) {
-      // Bundled track: looping, full volume (PaybackActivity.startMusic -2).
+      // Bundled file: looping; volume follows the requested track's Java
+      // volume (-2: 1.0, host playlist 0: 0.2; default bundled 1.0 before
+      // any track is requested) -- PaybackActivity.java:2068-2077.
       try { el.loop = true; } catch { /* immutable in a fake */ }
-      try { el.volume = 1; } catch { /* immutable in a fake */ }
+      try { el.volume = volumeForTrack(desired) ?? MUSIC_VOLUME_BUNDLED; }
+      catch { /* immutable in a fake */ }
       try { el.preload = "auto"; } catch { /* optional */ }
       try {
         el.addEventListener?.("error", () => warn("media-error",
@@ -122,6 +154,7 @@ export function createMusicBridge({
     if (!pendingPlay) return false;
     const a = ensureElement();
     if (!a) { pendingPlay = false; return false; }
+    applyVolume(desired);
     // Optimistic clear: two gesture listeners must not start two play() calls
     // for the same request.  A rejection restores it.
     pendingPlay = false;
@@ -172,9 +205,14 @@ export function createMusicBridge({
     if (stats.requested.length > 32) stats.requested.shift();
     if (!enabled) return false;
     if (BUNDLED_TRACKS.has(t)) {
+      // Volume follows the newly requested track on every path below --
+      // fresh start, live -2 <-> 0 switch (no restart), and a switch while
+      // background-paused/blocked -- per PaybackActivity.java:2068-2077.
+      applyVolume(t);
       if (backgroundPaused) {
         // Tab hidden: record the guest intent but do not start audible
-        // playback in the background.  resumeFromBackground() plays it.
+        // playback in the background.  resumeFromBackground() plays it at
+        // this track's volume (applied above; re-applied by tryPlay()).
         desired = t;
         pendingPlay = true;
         backgroundWasPlaying = true;
@@ -183,8 +221,9 @@ export function createMusicBridge({
       // ANDROID_startMusic returns early when the same track is already
       // playing; do the same instead of restarting the track every frame.
       // -2 and playlist 0 share one file, so switching between them must not
-      // restart it.  While a play() is blocked, keep waiting for a gesture
-      // rather than retrying on every guest request.
+      // restart it (no play()/rewind above; only el.volume changed).  While
+      // a play() is blocked, keep waiting for a gesture rather than retrying
+      // on every guest request.
       if (desired !== null && BUNDLED_TRACKS.has(desired)) {
         desired = t;
         if (pendingPlay) return true;
@@ -286,6 +325,7 @@ export function createMusicBridge({
       track: desired,
       loop: el ? !!el.loop : false,
       volume: el && el.volume != null ? el.volume : null,
+      targetVolume: desired !== null ? volumeForTrack(desired) : null,
       requested: stats.requested.slice(),
       playCalls: stats.playCalls,
       played: stats.played,

@@ -150,6 +150,17 @@ export class SceneThreadsDisposedError extends Error {
     this.errno = 125;
   }
 }
+/** Guest SP left its stack slot (or lost 16-byte alignment at a call
+ *  boundary).  Wasm linear memory has no guard page between slots, so
+ *  continuing would silently corrupt the adjacent thread's stack. */
+export class SceneStackOverflowError extends RangeError {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "SceneStackOverflowError";
+    this.code = "ESTACKOVERFLOW";
+    Object.assign(this, details);
+  }
+}
 const isTeardown = (e) => e instanceof SceneThreadsDisposedError || e?.code === "ECANCELED";
 
 export async function createSceneThreads({
@@ -202,6 +213,28 @@ export async function createSceneThreads({
       catch { return false; } })();
   const nestedCallerStats = { qsort: 0, looper: 0, pthread_once: 0, other: 0,
     total: 0, snapshotAcquires: 0, snapshotRestores: 0 };
+
+  // L1 guard: slots are adjacent ranges in one linear memory with no guard
+  // page, so an SP outside [base, base+size] would corrupt a neighbour.
+  // Checked only where a slot is known and the thread is live: idle or
+  // not-yet-instantiated instances have no engine yet (skipped, never a
+  // false positive), and AAPCS64 requires SP 16-byte aligned at public
+  // call boundaries (invoke/host_call/yield entry and return).
+  const stackStats = { stackViolations: 0 };
+  function assertStackPointer(thread, boundary) {
+    if (!thread?.engine || !thread.stack) return;
+    let sp;
+    try { sp = I64(thread.engine.reg_read_i64(31)); } catch { return; }
+    const base = BigInt(thread.stack.base), end = base + BigInt(thread.stack.size);
+    if (sp < base || sp > end || (sp & 15n) !== 0n) {
+      stackStats.stackViolations++;
+      throw new SceneStackOverflowError(
+        "guest stack pointer violation at " + boundary + ": thread " + thread.id +
+        " sp=0x" + (sp & 18446744073709551615n).toString(16) + " outside slot" +
+        " [0x" + base.toString(16) + ", 0x" + end.toString(16) + "] or misaligned",
+        { threadId: thread.id, sp, stackBase: base, stackEnd: end, boundary });
+    }
+  }
 
   function take(list, what) {
     if (!list.length) {
@@ -339,6 +372,7 @@ export async function createSceneThreads({
   /** A posted yield is a macrotask, but during teardown it must not run and
    *  resume the guest: that would restart a persistent loop forever. */
   function yieldPromise(thread) {
+    if (!disposed) assertStackPointer(thread, "yield");
     return new Promise((resolve) => {
       if (disposed) return; // never resolve: the Wasm stack stays suspended
       const handle = macrotask.post(() => {
@@ -388,6 +422,7 @@ export async function createSceneThreads({
       // Once disposed, never resume the guest.  Resolving with a value would
       // let a persistent game loop call host_call/yield again and spin.
       if (disposed) return new Promise(() => {});
+      assertStackPointer(thread, "host_call");
       // Same ABI as host_adapter.mjs: X0..X7 are visible to shims through the
       // exported globals, and X0 receives the result.
       for (let i = 0; i < 8; i++) thread.engine?.reg_write_i64(i, regs[i] ?? 0n);
@@ -502,9 +537,12 @@ export async function createSceneThreads({
 
   function invoke(thread, nameOrAddress, ...args) {
     if (disposed) throw new SceneThreadsDisposedError();
-    return serialize(thread, () => {
+    return serialize(thread, async () => {
+      assertStackPointer(thread, "invoke");
       const fn = resolveName(thread, nameOrAddress);
-      return Promise.resolve(fn(...callArgs(thread, nameOrAddress, args)));
+      const result = I64(await fn(...callArgs(thread, nameOrAddress, args)));
+      assertStackPointer(thread, "invoke-return");
+      return result;
     }).then(I64).catch((e) => {
       if (!isTeardown(e)) onError?.(e, thread, "invoke");
       throw e;
@@ -521,8 +559,13 @@ export async function createSceneThreads({
     }
     await thread.ready;
     const fn = resolveName(thread, nameOrAddress);
+    assertStackPointer(thread, "invokeNested");
     const frame = acquireSnapshotFrame(thread, snapshotBindings(thread.raw));
-    try { return I64(await fn(...callArgs(thread, nameOrAddress, args))); }
+    try {
+      const result = I64(await fn(...callArgs(thread, nameOrAddress, args)));
+      assertStackPointer(thread, "invokeNested-return");
+      return result;
+    }
     finally {
       try { restoreSnapshotFrame(frame); }
       finally { releaseSnapshotFrame(thread, frame); }
@@ -551,6 +594,7 @@ export async function createSceneThreads({
     if (typeof run !== "function")
       throw new TypeError("invokeNestedBatch needs a run callback");
     await thread.ready;
+    assertStackPointer(thread, "invokeNestedBatch");
     const fn = resolveName(thread, nameOrAddress);
     const frame = acquireSnapshotFrame(thread, snapshotBindings(thread.raw));
     try {
@@ -561,7 +605,9 @@ export async function createSceneThreads({
             caller === "pthread_once" ? caller : "other"]++;
           nestedCallerStats.total++;
         }
-        return I64(await fn(...callArgs(thread, nameOrAddress, args)));
+        const result = I64(await fn(...callArgs(thread, nameOrAddress, args)));
+        assertStackPointer(thread, "invokeNestedBatch-return");
+        return result;
       };
       return await run(call);
     } finally {
@@ -655,6 +701,8 @@ export async function createSceneThreads({
     invoke,
     invokeNested,
     invokeNestedBatch,
+    stats: stackStats,
+    stackStats: () => ({ ...stackStats }),
     nestedStats: () => ({ enabled: nestedStatsEnabled, ...nestedCallerStats }),
     resetNestedStats: () => { for (const k of Object.keys(nestedCallerStats)) nestedCallerStats[k] = 0; },
     spawn,

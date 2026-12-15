@@ -109,8 +109,12 @@ SFT_LSL, SFT_LSR, SFT_ASR, SFT_ROR = 1, 3, 4, 5
 EXT_UXTB, EXT_UXTH, EXT_UXTW, EXT_UXTX = 1, 2, 3, 4
 EXT_SXTB, EXT_SXTH, EXT_SXTW, EXT_SXTX = 5, 6, 7, 8
 
+# autia1716/autib1716 are HINT-space PAC aliases (no operands): architectural
+# NOPs when FEAT_PAC is absent, and this translator never PAC-signs pointers,
+# so they share the paciasp/autiasp policy below.
 NOP_MNEMONICS = frozenset((
     "nop", "bti", "hint", "paciasp", "autiasp", "pacibsp", "autibsp",
+    "autia1716", "autib1716",
     "dmb", "dsb", "isb", "clrex", "sev", "sevl", "wfe", "wfi", "yield",
     "prfm", "esb", "psb csync", "tsb csync", "sb",
 ))
@@ -778,7 +782,7 @@ def lower(ins):
         return _put(dst, _extend(_gpr(src), ext))
 
     # ---- bitfields -----------------------------------------------------------
-    if m in ("ubfx", "sbfx", "ubfiz", "sbfiz", "bfi", "bfxil", "extr") and \
+    if m in ("ubfx", "sbfx", "ubfiz", "sbfiz", "bfi", "bfc", "bfxil", "extr") and \
             len(ops) >= 3 and ops[0].type == A.ARM64_OP_REG:
         dst = ins.reg_name(ops[0].reg)
         width = _kind(dst)[1]
@@ -802,6 +806,12 @@ def lower(ins):
                 shift = _c(64 - bits)
                 low += shift + _word(I64_SHL) + shift + _word(I64_SHR_S)
             return _put(dst, low + _c(lsb) + _word(I64_SHL) + _mask(width))
+        if m == "bfc":
+            # BFC is BFI with a zero source (capstone gives no source operand):
+            # clear bits [lsb, lsb+bits) of Rd, leave the rest untouched.
+            lsb, bits = imms[0], imms[1]
+            fmask = (((1 << bits) - 1) << lsb) & mask_w
+            return _put(dst, _gpr(dst) + _c(mask_w ^ fmask) + _word(I64_AND))
         if m == "bfi":
             lsb, bits = imms[0], imms[1]
             fmask = (((1 << bits) - 1) << lsb) & mask_w
@@ -836,6 +846,10 @@ def lower(ins):
                        _c(64 - lsb) + _word(I64_SHL) + _word(I64_OR))
         return _put(dst, out)
 
+    # ---- LSE atomics ---------------------------------------------------------
+    if m in _ATOMIC_MNEMONICS:
+        return _atomic_rmw(ins, ops, m)
+
     # ---- loads and stores ----------------------------------------------------
     mem_mn = {
         "ldr", "ldur", "str", "stur", "ldrb", "ldurb", "strb", "sturb",
@@ -857,6 +871,62 @@ def lower(ins):
 # =============================================================================
 # Single-register memory operations
 # =============================================================================
+# Ordering suffixes (a/l/al) do not change the value semantics; under the
+# cooperative single-realm model every form is a single-block seq-cst RMW
+# with no yield inside the lowering (see _atomic_rmw).
+_ATOMIC_CAS = frozenset(("cas", "casa", "casl", "casal"))
+_ATOMIC_SWP = frozenset(("swp", "swpa", "swpl", "swpal"))
+_ATOMIC_LDADD = frozenset(("ldadd", "ldadda", "ldaddl", "ldaddal"))
+_ATOMIC_MNEMONICS = _ATOMIC_CAS | _ATOMIC_SWP | _ATOMIC_LDADD
+
+
+def _atomic_rmw(ins, ops, m):
+    """LSE RMW: snapshot old value in scratch, store, return OLD in Rd.
+
+    Rd is written last, so aliasing between Rd, the value/expected source and
+    the base register is safe: every source read happens before the Rd write
+    (the expected value for CAS is ops[0], which is Rd itself, and is compared
+    before Rd is overwritten with the old value).  W forms operate on the low
+    32 bits and the result is zero-extended by _put / the i32 load.
+    """
+    mem = next((op for op in ops if op.type == A.ARM64_OP_MEM), None)
+    reg_ops = [op for op in ops if op.type == A.ARM64_OP_REG]
+    if mem is None or len(reg_ops) < 2 or ops[0].type != A.ARM64_OP_REG:
+        raise NotImplementedError("atomic form: " + ins.op_str)
+    dst = ins.reg_name(ops[0].reg)
+    kind = _kind(dst)
+    if kind[0] != "gpr":
+        raise NotImplementedError("atomic destination " + dst)
+    width = kind[1]
+    addr = _mem_addr(mem, ins)
+
+    def load_old():
+        if width == 64:
+            return addr + _word(I32_WRAP) + _word(I64_LOAD) + _memarg(3)
+        return addr + _word(I32_WRAP) + _word(I32_LOAD) + _memarg(2) + _word(I64_EXT_U32)
+
+    def masked(code):
+        return code + _mask(32) if width == 32 else code
+
+    def store_code(value):
+        code = addr + _word(I32_WRAP) + value
+        if width == 32:
+            return code + _word(I32_WRAP) + _word(I32_STORE) + _memarg(2)
+        return code + _word(I64_STORE) + _memarg(3)
+
+    src = ins.reg_name(ops[1].reg)
+    out = bytearray(load_old() + _lset())          # scratch = old value
+    if m in _ATOMIC_CAS:
+        cond = _lget() + masked(_gpr(dst)) + _word(I64_EQ)
+        out += _if_void(cond, store_code(masked(_gpr(src))), b"")
+    elif m in _ATOMIC_SWP:
+        out += store_code(masked(_gpr(src)))
+    else:  # ldadd family: wrapping add of the source register
+        out += store_code(_lget() + masked(_gpr(src)) + _word(I64_ADD))
+    out += _put(dst, _lget())
+    return bytes(out)
+
+
 def _single_mem(ins, ops, m):
     if m in ("ldxp", "stxp", "ldaxp", "stlxp"):
         # Exclusive pair accesses are not covered; never mis-lower them.

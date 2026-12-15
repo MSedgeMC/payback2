@@ -87,6 +87,127 @@ const gapRing = (FPS_METER || GOVERNOR_ON) ? new Float32Array(256) : null;
 let gapIdx = 0, gapCount = 0, lastPresentPerf = null;
 let govStepIdx = 0, govBadSince = null, govGoodSince = null;
 const presentHistory = []; // {t, n} at <=2Hz ticks, only when meter/governor on
+// --- Input-latency telemetry (I1 plumbing; no guest-behaviour change) ---
+// Fixed 256-entry ring + bounded 64-entry pending queue, O(1) per forwarded
+// input, no DOM writes. eventTs is the source Event.timeStamp / payload
+// timeStamp (DOMHighResTimeStamp, time-origin based); dispatchTs/presentTs
+// use performance.now() (same time origin per spec, so deltas are comparable).
+// presentTs is filled by the first onPresent sweep after dispatch; samples
+// still pending >1000ms at a sweep expire, and oldest pending drops at cap.
+// *-flush kinds are payloads emitted by desktopControls.onPresent itself:
+// their timeStamp is the flush time, not the originating physical event
+// (accumulated in desktop_controls.mjs), so they are reported separately.
+const IL_KINDS = ["pointer", "key", "pointer-cancel", "desktop-move", "aim",
+  "fire", "desktop-move-flush", "aim-flush", "fire-flush", "desktop-other"];
+const IL_POINTER = 0, IL_KEY = 1, IL_POINTER_CANCEL = 2, IL_MOVE = 3, IL_AIM = 4,
+  IL_FIRE = 5, IL_MOVE_FLUSH = 6, IL_AIM_FLUSH = 7, IL_FIRE_FLUSH = 8, IL_OTHER = 9;
+const IL_RING_SIZE = 256, IL_PENDING_MAX = 64, IL_STALE_MS = 1000;
+const IL_EMPTY = 0, IL_PENDING = 1, IL_RESOLVED = 2, IL_DROPPED = 3, IL_EXPIRED = 4;
+const ilRing = Array.from({ length: IL_RING_SIZE },
+  () => ({ kind: -1, state: IL_EMPTY, eventTs: NaN, dispatchTs: NaN, presentTs: NaN }));
+let ilHead = 0, ilCount = 0; // next ring write slot / valid entries
+const ilPending = new Int32Array(IL_PENDING_MAX);
+let ilPendingHead = 0, ilPendingCount = 0;
+const ilCounts = IL_KINDS.map(() => ({ recorded: 0, resolved: 0, dropped: 0, expired: 0, pending: 0 }));
+let ilInPresentFlush = false;
+let ilSkippedNoTimestamp = 0;
+function desktopLatencyKind(pointerId) {
+  if (pointerId === VIRTUAL_IDS.move) return ilInPresentFlush ? IL_MOVE_FLUSH : IL_MOVE;
+  if (pointerId === VIRTUAL_IDS.aim) return ilInPresentFlush ? IL_AIM_FLUSH : IL_AIM;
+  if (pointerId === VIRTUAL_IDS.fire) return ilInPresentFlush ? IL_FIRE_FLUSH : IL_FIRE;
+  return IL_OTHER;
+}
+function recordInputLatency(kind, eventTs, dispatchTs) {
+  if (!(kind >= 0 && kind < IL_KINDS.length)) kind = IL_OTHER;
+  if (!Number.isFinite(eventTs) || !Number.isFinite(dispatchTs)) {
+    ilSkippedNoTimestamp++;
+    return;
+  }
+  if (ilPendingCount >= IL_PENDING_MAX) { // drop oldest pending, count it
+    const old = ilRing[ilPending[ilPendingHead]];
+    if (old.state === IL_PENDING) {
+      old.state = IL_DROPPED; old.presentTs = NaN;
+      ilCounts[old.kind].dropped++; ilCounts[old.kind].pending--;
+    }
+    ilPendingHead = (ilPendingHead + 1) % IL_PENDING_MAX; ilPendingCount--;
+  }
+  const slot = ilHead;
+  ilHead = (ilHead + 1) % IL_RING_SIZE;
+  if (ilCount < IL_RING_SIZE) ilCount++;
+  const e = ilRing[slot];
+  // Reuse of a still-pending slot is unreachable at these caps (256 > 64):
+  // pending slots are dropped above long before ring wrap reaches them.
+  if (e.state === IL_PENDING) { ilCounts[e.kind].dropped++; ilCounts[e.kind].pending--; }
+  e.kind = kind; e.state = IL_PENDING; e.eventTs = eventTs;
+  e.dispatchTs = dispatchTs; e.presentTs = NaN;
+  ilPending[(ilPendingHead + ilPendingCount) % IL_PENDING_MAX] = slot;
+  ilPendingCount++;
+  ilCounts[kind].recorded++; ilCounts[kind].pending++;
+}
+function settleInputLatencyOnPresent(now) {
+  if (!Number.isFinite(now)) return;
+  while (ilPendingCount > 0) {
+    const e = ilRing[ilPending[ilPendingHead]];
+    ilPendingHead = (ilPendingHead + 1) % IL_PENDING_MAX; ilPendingCount--;
+    if (e.state !== IL_PENDING) continue; // stale queue entry (see record)
+    ilCounts[e.kind].pending--;
+    if (now - e.dispatchTs > IL_STALE_MS) {
+      e.state = IL_EXPIRED; e.presentTs = NaN; ilCounts[e.kind].expired++;
+    } else {
+      e.state = IL_RESOLVED; e.presentTs = now; ilCounts[e.kind].resolved++;
+    }
+  }
+}
+function summarizeInputLatency() {
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  const stat = (arr) => {
+    if (!arr.length) return { n: 0, p50: null, p95: null, max: null };
+    const s = arr.slice().sort((a, b) => a - b); // same p95 pick as gapRing meter
+    const pick = (q) => r3(s[Math.min(s.length - 1, Math.floor(q * s.length))]);
+    return { n: s.length, p50: pick(0.5), p95: pick(0.95), max: r3(s[s.length - 1]) };
+  };
+  const dispatchSamples = IL_KINDS.map(() => []);
+  const presentSamples = IL_KINDS.map(() => []);
+  const last = new Array(IL_KINDS.length).fill(null);
+  for (let i = 0; i < ilCount; i++) { // newest -> oldest
+    const e = ilRing[(ilHead - 1 - i + IL_RING_SIZE) % IL_RING_SIZE];
+    if (e.kind < 0) continue;
+    if (!last[e.kind]) {
+      const d = e.dispatchTs - e.eventTs, p = e.presentTs - e.eventTs;
+      last[e.kind] = {
+        eventTs: r3(e.eventTs), dispatchTs: r3(e.dispatchTs),
+        presentTs: Number.isFinite(e.presentTs) ? r3(e.presentTs) : null,
+        dispatchMs: Number.isFinite(d) ? r3(d) : null,
+        eventToPresentMs: Number.isFinite(e.presentTs) && Number.isFinite(p) ? r3(p) : null,
+        state: ["empty", "pending", "resolved", "dropped", "expired"][e.state] || "empty",
+      };
+    }
+    if (e.state === IL_RESOLVED) { // percentiles over completed ring samples only
+      const d = e.dispatchTs - e.eventTs, p = e.presentTs - e.eventTs;
+      if (Number.isFinite(d) && d >= 0) dispatchSamples[e.kind].push(d);
+      if (Number.isFinite(p) && p >= 0) presentSamples[e.kind].push(p);
+    }
+  }
+  const kinds = {};
+  let recordedTotal = 0, resolvedTotal = 0, droppedTotal = 0, expiredTotal = 0;
+  IL_KINDS.forEach((name, k) => {
+    const c = ilCounts[k];
+    recordedTotal += c.recorded; resolvedTotal += c.resolved;
+    droppedTotal += c.dropped; expiredTotal += c.expired;
+    kinds[name] = { ...c, last: last[k], dispatchMs: stat(dispatchSamples[k]),
+      eventToPresentMs: stat(presentSamples[k]) };
+  });
+  return {
+    enabled: true,
+    clock: "eventTs=Event.timeStamp/payload timeStamp (DOMHighRes, time-origin); dispatchTs/presentTs=performance.now() (same origin)",
+    definition: "dispatchMs=dispatchTs-eventTs; eventToPresentMs=presentTs-eventTs; presentTs=first onPresent (guest eglSwapBuffers sink) after dispatch; percentiles/resolved ring samples only; negative deltas excluded from percentiles",
+    note: "desktop-move/aim/fire merge every source reaching desktopDispatch by virtual contact (WASD, mouse aim/fire, gamepad stick/aim/fire are not separable at this seam); *-flush samples carry flush time, not originating event time",
+    limits: { ringSize: IL_RING_SIZE, pendingMax: IL_PENDING_MAX, staleMs: IL_STALE_MS },
+    recordedTotal, resolvedTotal, droppedTotal, expiredTotal,
+    pending: ilPendingCount, skippedNoTimestamp: ilSkippedNoTimestamp,
+    kinds,
+  };
+}
 // ?audio=0 restores the pre-existing silent OpenSL path exactly: the object
 // model still counts buffers, nothing is copied out and no callback fires.
 const AUDIO_ENABLED = QUERY.get("audio") !== "0";
@@ -205,6 +326,7 @@ const provenance = {
   inputEvents: { pointer: 0, key: 0, pointerDown: 0, pointerMove: 0,
     pointerUp: 0, pointerCancel: 0 },
   inputDispatches: [],
+  inputLatency: summarizeInputLatency(), // I1 plumbing; refreshed on read + <=2Hz in onPresent
   // Production instrumentation guard state: ?allowInstrumented=1 opt-in plus
   // bounded scan of diagnostic cov_*/indw_*/watch_* exports (scene_runtime).
   allowInstrumented: ALLOW_INSTRUMENTED,
@@ -217,6 +339,11 @@ const provenance = {
     lastRead: null, eligible: false },
   loaderJoins: { spawns: 0, joins: [], gameThreadJoins: 0 },
   pointerCapture: { acquired: 0, released: 0, lost: 0, active: 0 },
+  // Unlocked fallback (pointer lock rejected/unavailable): sticky diagnostic
+  // that lock was unavailable for the current/last attempt, plus the live
+  // capture mode maintained by syncDesktopButton ("off"|"locked"|"unlocked").
+  pointerLockUnavailable: false,
+  desktopCaptureMode: "off",
   runtimeState: null,
   // WebGL context loss is recorded, never reported as recovered: this page
   // cannot rebuild guest GL objects (see the webglcontextlost handler).
@@ -229,6 +356,7 @@ window.__PB_STATIC = {
     // The persistent guest thread progresses independently of animation frames.
     if (provenance.bootStatus === "BOOT OK")
       checkRuntimeHealth(window.__PB_STATIC.runtime?.stats);
+    provenance.inputLatency = summarizeInputLatency(); // p50/p95 computed on read
     return structuredClone(provenance);
   },
   // Bounded, JSON-safe state summary for the harness. The full runtime (with
@@ -265,6 +393,7 @@ window.__PB_STATIC = {
     });
   },
   setStage: (stage) => setStage(String(stage)),
+  getInputLatency: () => summarizeInputLatency(),
   // Audio telemetry: live object, refreshed from the shim + sink counters.
   getAudio: () => {
     const r = window.__PB_STATIC.runtime;
@@ -572,7 +701,10 @@ async function start() {
     // After context loss guest threads may still swap on the dead context;
     // those are not presentations and must not overwrite the reload status.
     if (provenance.webglContextLost) return;
-    desktopControlsInstance?.onPresent?.(performance.now());
+    settleInputLatencyOnPresent(performance.now());
+    ilInPresentFlush = true;
+    try { desktopControlsInstance?.onPresent?.(performance.now()); }
+    finally { ilInPresentFlush = false; }
     provenance.presents++;
     const now = performance.now();
     provenance.lastPresentAt = now;
@@ -589,6 +721,7 @@ async function start() {
     // noise and cost. Counters stay exact; UI text is throttled.
     if (now - lastPresentUiAt >= 500) {
       lastPresentUiAt = now;
+      provenance.inputLatency = summarizeInputLatency();
       let meterText = `presents: ${provenance.presents}`;
       if (gapRing && gapCount >= 8) {
         const gaps = Array.from(gapRing.subarray(0, gapCount)).sort((a, b) => a - b);
@@ -769,12 +902,21 @@ async function start() {
   // memory or private test hooks are involved.
   let desktopControls = null;
   let captureRequested = false;
+  // Unlocked mouse mode: set only when a user-initiated pointer-lock request
+  // is rejected (or pointerlockerror fires) so aim/fire can still engage on
+  // the canvas without lock. Cleared by cleanupDesktop and by a later real
+  // lock (pointerlockchange to locked). Locked behaviour is unchanged.
+  let unlockedCapture = false;
   let lockGeneration = 0;
   let cleaningCapture = false;
   const escapeGate = createEscapeGate();
   function captureActive() {
-    return !!desktopControls && desktopControls.active && captureRequested &&
-      document.pointerLockElement === canvas && document.hasFocus() !== false &&
+    // Locked mode (original contract): captureRequested AND lock held.
+    // Unlocked fallback: unlockedCapture alone (same desktopControls surface,
+    // canvas-target fire/aim guards in the mouse handlers still apply).
+    return !!desktopControls && desktopControls.active &&
+      (unlockedCapture || (captureRequested && document.pointerLockElement === canvas)) &&
+      document.hasFocus() !== false &&
       !stopped && !runtime.stats?.disposed;
   }
   const rectOf = () => canvas.getBoundingClientRect();
@@ -853,7 +995,8 @@ async function start() {
     provenance.pointerCapture.active = activePointers.size;
     setStage(`input:pointer:${payload.action}`);
     provenance.inputEvents.pointer++;
-    try { runtime.dispatchPointer(payload); }
+    const dispatchTs = performance.now();
+    try { runtime.dispatchPointer(payload); recordInputLatency(IL_POINTER, payload.timeStamp, dispatchTs); }
     catch (err) { log(`dispatchPointer error: ${err.message || err}`); }
   }
   function cancelActivePointers(reason) {
@@ -862,12 +1005,15 @@ async function start() {
     for (const [pointerId, pos] of activePointers) {
       provenance.inputEvents.pointer++;
       provenance.inputEvents.pointerCancel++;
+      const payload = {
+        type: "cancel", action: "CANCEL", pointerId,
+        pointerType: pos.pointerType || "mouse", x: pos.x, y: pos.y, pressure: 0,
+        reason, timeStamp: performance.now(),
+      };
+      const dispatchTs = performance.now();
       try {
-        runtime.dispatchPointer({
-          type: "cancel", action: "CANCEL", pointerId,
-          pointerType: pos.pointerType || "mouse", x: pos.x, y: pos.y, pressure: 0,
-          reason, timeStamp: performance.now(),
-        });
+        runtime.dispatchPointer(payload);
+        recordInputLatency(IL_POINTER_CANCEL, payload.timeStamp, dispatchTs);
       } catch (err) { log(`dispatchPointer(cancel) error: ${err.message || err}`); }
       releaseCapture(pointerId);
     }
@@ -916,8 +1062,9 @@ async function start() {
     if (e.code === "Escape") {
       if (e.type === "keydown") {
         // Ordinary press outside capture owns its keyup (Android BACK).
-        escapeGate.keydown(captureRequested);
-        if (captureRequested) {
+        const escapeCapture = captureRequested || unlockedCapture;
+        escapeGate.keydown(escapeCapture);
+        if (escapeCapture) {
           cleanupDesktop("escape");
           e.preventDefault();
           return;
@@ -933,7 +1080,8 @@ async function start() {
     if (typeof runtime.dispatchKey !== "function") return;
     setStage(`input:key:${keyEvent(e).action}`);
     provenance.inputEvents.key++;
-    try { runtime.dispatchKey(keyEvent(e)); }
+    const dispatchTs = performance.now();
+    try { runtime.dispatchKey(keyEvent(e)); recordInputLatency(IL_KEY, e.timeStamp, dispatchTs); }
     catch (err) { log(`dispatchKey error: ${err.message || err}`); }
   }
   for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"])
@@ -947,21 +1095,29 @@ async function start() {
     window.addEventListener(type, forwardKey);
 
   // Audio may only start inside a real user gesture, so the sink is created
-  // (and the AudioContext resumed) on the first pointerdown/keydown and never
-  // before.  Without a gesture the ring buffer still records PCM and the
-  // engine keeps mixing; there is simply no output device yet.
+  // (and the AudioContext resumed) on a pointerdown/keydown and never before.
+  // The listeners stay registered for EVERY gesture, not just the first:
+  // Chromium coalesces ctx.resume() while a promise is pending: a
+  // no-activation call (e.g. visibilitychange below) wedges forever and
+  // later gesture calls return that same pending promise, so we must
+  // NEVER call ctx.resume() without a gesture (live Chrome 158, Wave-15
+  // in scene_audio.mjs).  The sink therefore defers {fromGesture:false}
+  // calls and the next gesture here drives recovery; it no-ops cheaply
+  // while running.  OS interruptions auto-resume at browser level via
+  // onstatechange, needing no JS resume call at all.
+  // Without a gesture the ring buffer still records PCM and the engine keeps
+  // mixing; there is simply no output device yet.
   let audioGestureDone = false;
   function resumeAudioOnGesture(kind) {
-    if (audioGestureDone) return;
+    const firstGesture = !audioGestureDone;
     audioGestureDone = true;
-    window.removeEventListener("pointerdown", onAudioGesture, true);
-    window.removeEventListener("keydown", onAudioGesture, true);
     if (typeof runtime?.resumeAudio !== "function") return;
-    Promise.resolve(runtime.resumeAudio()).then((ok) => {
+    Promise.resolve(runtime.resumeAudio({ fromGesture: true })).then((ok) => {
+      if (!firstGesture) return; // later gestures: recovery attempt only
       const audio = window.__PB_STATIC.audio;
       log(`audio resume (${kind}) -> ${ok ? "running" : "not running"}` +
         (audio && audio.state ? `; state=${audio.state}` : ""));
-    }).catch((err) => log(`audio resume failed: ${err.message || err}`));
+    }).catch((err) => { if (firstGesture) log(`audio resume failed: ${err.message || err}`); });
   }
   function onAudioGesture(e) { resumeAudioOnGesture(e.type); }
   window.addEventListener("pointerdown", onAudioGesture, true);
@@ -1050,9 +1206,11 @@ async function start() {
       // suspended while hidden; only if a gesture ever unlocked it), then
       // restore music only if it was playing before the hide -- the bridge
       // no-ops for stopped/idle music and never starts it here.  Visibility
-      // is not a user gesture, so a blocked play() still waits for one.
+      // is not a user gesture, so a blocked play() still waits for one, and
+      // { fromGesture: false } defers the sink without calling ctx.resume()
+      // (Chromium would wedge that promise); next gesture drives recovery.
       if (audioGestureDone && typeof runtime?.resumeAudio === "function") {
-        Promise.resolve(runtime.resumeAudio()).catch((err) =>
+        Promise.resolve(runtime.resumeAudio({ fromGesture: false })).catch((err) =>
           log(`audio resume (visible) failed: ${err?.message || err}`));
       }
       try {
@@ -1153,8 +1311,10 @@ async function start() {
           x: Math.round(payload.x * canvas.width / 1920),
           y: Math.round(payload.y * canvas.height / 1080) }
       : payload;
+    const dispatchTs = performance.now();
     try {
       runtime.dispatchPointer(scaled);
+      recordInputLatency(desktopLatencyKind(scaled.pointerId), scaled.timeStamp, dispatchTs);
       return true;
     } catch (err) {
       log(`desktop dispatchPointer error: ${err && err.message ? err.message : err}`);
@@ -1166,9 +1326,13 @@ async function start() {
   });
   const desktopButton = document.getElementById("desktop-controls");
   function syncDesktopButton() {
-    if (!desktopButton) return;
     const on = captureActive();
-    desktopButton.textContent = on ? "Disable mouse + WASD" : "Enable mouse + WASD";
+    const unlockedOn = on && unlockedCapture;
+    provenance.desktopCaptureMode = on ? (unlockedOn ? "unlocked" : "locked") : "off";
+    if (!desktopButton) return;
+    desktopButton.textContent = on
+      ? (unlockedOn ? "Disable mouse + WASD (unlocked)" : "Disable mouse + WASD")
+      : "Enable mouse + WASD";
     desktopButton.classList.toggle("active", on);
     desktopButton.setAttribute("aria-pressed", String(on));
   }
@@ -1180,12 +1344,36 @@ async function start() {
     const now = performance.now();
     desktopControls.disable(now, reason); // emits releases before the gate closes
     captureRequested = false;
+    unlockedCapture = false;
     if (document.pointerLockElement === canvas) {
       try { document.exitPointerLock?.(); } catch (_) { /* already released */ }
     }
     syncDesktopButton();
     cleaningCapture = false;
     log(`desktop capture released (${reason}); normal menu/touch input restored`);
+  }
+  // Pointer-lock unavailable fallback: enter unlocked mouse mode on the same
+  // desktopControls surface instead of tearing capture down. Only reachable
+  // from a user click on the Enable button (rejection / pointerlockerror);
+  // locked success never passes through here.
+  function enterUnlockedCapture(reason) {
+    if (!desktopControls || stopped || runtime.stats?.disposed) {
+      unlockedCapture = false;
+      captureRequested = false;
+      return false;
+    }
+    if (unlockedCapture) return true; // duplicate rejection/error for one attempt
+    cancelActivePointers("pointer-lock-unavailable");
+    escapeGate.clear();
+    captureRequested = false;
+    unlockedCapture = true;
+    provenance.pointerLockUnavailable = true;
+    desktopControls.enable();
+    lockGeneration++; // invalidate stale promise/error callbacks for this attempt
+    syncDesktopButton();
+    desktopControls.armFire();
+    log("mouse aim unlocked fallback: pointer lock unavailable, using canvas mouse aim/fire");
+    return true;
   }
   onFault = (phase) => cleanupDesktop(`fault:${phase}`);
   if (desktopButton) {
@@ -1227,7 +1415,9 @@ async function start() {
       if (request && typeof request.then === "function") {
         request.then(onLocked, (err) => {
           log(`pointer lock rejected: ${err && err.message ? err.message : err}`);
-          if (generation === lockGeneration) cleanupDesktop("lock-rejected");
+          if (generation === lockGeneration &&
+              !enterUnlockedCapture("lock-rejected"))
+            cleanupDesktop("lock-rejected");
         });
       } else {
         onLocked();
@@ -1235,10 +1425,20 @@ async function start() {
     });
   }
   document.addEventListener("pointerlockerror", () => {
-    cleanupDesktop("lock-error");
+    // After a user click (captureRequested pending) this is the same
+    // lock-unavailable signal as a rejected promise: fall back unlocked
+    // instead of cleaning up. Already-unlocked is a duplicate signal.
+    if (unlockedCapture) return;
+    if (captureRequested && !enterUnlockedCapture("lock-error"))
+      cleanupDesktop("lock-error");
+    else if (!captureRequested)
+      cleanupDesktop("lock-error");
   });
   document.addEventListener("pointerlockchange", () => {
     if (document.pointerLockElement !== canvas) {
+      // No lock is held in unlocked mode: a change to "not locked" must not
+      // tear the fallback down (it also fires for the rejected attempt).
+      if (unlockedCapture) return;
       if (captureRequested || (desktopControls && desktopControls.active))
         cleanupDesktop("lock-lost");
       return;
@@ -1247,6 +1447,9 @@ async function start() {
       try { document.exitPointerLock?.(); } catch (_) { /* ignored */ }
       return;
     }
+    // Real lock acquired: unlocked fallback (if any) is superseded.
+    unlockedCapture = false;
+    provenance.pointerLockUnavailable = false;
     cancelActivePointers("pointer-lock"); // release pre-existing menu/touch contacts
     escapeGate.clear();
     desktopControls.enable();
@@ -1257,7 +1460,15 @@ async function start() {
   });
   document.addEventListener("mousemove", (e) => {
     if (!captureActive() || (!e.movementX && !e.movementY)) return;
-    desktopControls.aim(e.movementX || 0, e.movementY || 0, e.timeStamp);
+    const dx = e.movementX || 0, dy = e.movementY || 0;
+    // Right-hold aim (aimDown) keeps the original accumulator path. A held
+    // button without it (left fire held, or a move racing ahead of the
+    // right-button mousedown) opens the aim contact via aimAxis instead, so
+    // fire+move aims rather than shooting straight ahead. No button held and
+    // no active aim: emit nothing, so stray moves never open an aim contact
+    // (menus stay safe). One state object build per captured mousemove.
+    if (desktopControls.state.aimActive) desktopControls.aim(dx, dy, e.timeStamp);
+    else if (e.buttons & 3) desktopControls.aimAxis(dx, dy, e.timeStamp);
   });
   document.addEventListener("mousedown", (e) => {
     if (!captureActive() || e.target !== canvas) return;
@@ -1268,7 +1479,13 @@ async function start() {
   });
   document.addEventListener("mouseup", (e) => {
     if (!captureActive()) return;
-    if (e.button === 0) desktopControls.fireUp(e.timeStamp);
+    if (e.button === 0) {
+      desktopControls.fireUp(e.timeStamp);
+      // End only an axis-opened aim (left-held move). A right-hold aimDown
+      // contact has aimAxisEngaged=false, so this guard (and aimAxisEnd
+      // itself) leaves it untouched while the right button stays held.
+      if (desktopControls.state.aimAxisEngaged) desktopControls.aimAxisEnd(e.timeStamp);
+    }
     else if (e.button === 2) desktopControls.aimUp(e.timeStamp);
   });
   document.addEventListener("contextmenu", (e) => {

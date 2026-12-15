@@ -77,6 +77,7 @@ enum { AIM_IDLE, AIM_INITIAL, AIM_TRACK, AIM_RELEASE_EDGE, AIM_REANCHOR };
 /* Android KeyEvent codes for the capture bindings. */
 enum { KEY_UP = 19, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
        KEY_A = 29, KEY_D = 32, KEY_S = 47, KEY_W = 51 };
+enum { KEY_BACK = 4 };  /* Android KEYCODE_BACK; window.m Escape + pad Menu */
 
 static int g_capture;
 static pb_input_contact g_contacts[PB_INPUT_MAX_CONTACTS];
@@ -85,6 +86,15 @@ static uint8_t g_movement_keys[KEY_W + 1];
 static int g_move_pending;
 static double g_aim_x, g_aim_y;  /* Desired surface point, including subpixels. */
 static int g_aim_stage;
+/* Gamepad-owned state (gamepad_macos.m). Per-owner masks mirror the web
+ * desktop_controls.mjs contract: a deflected pad stick wins over the
+ * movement keys (centred hands back), and releasing a pad-owned aim/fire
+ * contact never closes one the mouse still owns. */
+enum { PB_AIM_OWNER_MOUSE = 1, PB_AIM_OWNER_PAD_AXIS = 2, PB_AIM_OWNER_PAD_BUTTON = 4 };
+enum { PB_FIRE_OWNER_MOUSE = 1, PB_FIRE_OWNER_PAD = 2 };
+static unsigned g_aim_owners, g_fire_owners;
+static float g_pad_stick_x, g_pad_stick_y;  /* desktop: +x right, +y forward */
+static int g_pad_stick_active;
 
 /* Virtual contact positions in the engine's 1920×1080 HUD. */
 static const int move_x = 194, move_y = 862;
@@ -97,6 +107,212 @@ static long long pb_mono_ms_now(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+/* ---- I1 input-latency telemetry (native counterpart of the web ring) -----
+ * Fixed 256-entry ring + bounded 64-entry pending queue, O(1) per dispatched
+ * input, mirroring web/translated/run_v2.mjs (WAVE11_2026-12-15.md \u00a72).
+ * entry_ns is taken at dispatch-helper entry (no OS event timestamp reaches
+ * main.c: window.m passes none); jni_done_ns is taken immediately after the
+ * guest JNI input callback returns; present_ns is filled by the first
+ * eglSwapBuffers settle after dispatch (egl_shim.c w_eglSwapBuffers).
+ * Samples still pending >1000ms at a settle expire; oldest pending drops at
+ * the 64 cap. Counting is always on (O(1), a few dozen ns); the summary line
+ * is emitted only when PB_INPUT_LATENCY=1 (graceful exit + periodic).
+ * Guest ABI is untouched: pb_jni_set_motion/pb_jni_set_key payloads and the
+ * native callback arguments are computed exactly as before. */
+static uint64_t pb_mono_ns_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+enum { PB_IL_MOTION, PB_IL_KEY, PB_IL_CAPTURE, PB_IL_KINDS };
+enum { PB_IL_EMPTY, PB_IL_PENDING, PB_IL_RESOLVED, PB_IL_DROPPED, PB_IL_EXPIRED };
+#define PB_IL_RING_SIZE 256
+#define PB_IL_PENDING_MAX 64
+#define PB_IL_STALE_NS (1000ull * 1000000ull)
+
+typedef struct {
+    uint8_t  kind, state;
+    uint64_t entry_ns, jni_done_ns, present_ns;
+} pb_il_entry;
+
+static pb_il_entry g_il_ring[PB_IL_RING_SIZE];
+static int g_il_ring_head, g_il_ring_count;
+static int g_il_pending[PB_IL_PENDING_MAX];
+static int g_il_pending_head, g_il_pending_count;
+static struct { unsigned long recorded, resolved, dropped, expired, pending; }
+    g_il_counts[PB_IL_KINDS];
+static pthread_mutex_t g_il_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_il_swaps;
+static int g_il_enabled_cache = -1;
+
+static int pb_il_enabled(void)
+{
+    if (g_il_enabled_cache < 0) {
+        const char *e = getenv("PB_INPUT_LATENCY");
+        g_il_enabled_cache = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return g_il_enabled_cache;
+}
+
+/* Allocate a ring slot at dispatch entry. Caller holds g_input_lock, which
+ * serialises all recorders; the slot is queued for settle in record_done. */
+static int pb_il_record_start(int kind, uint64_t entry_ns)
+{
+    pthread_mutex_lock(&g_il_lock);
+    if (g_il_pending_count >= PB_IL_PENDING_MAX) {  /* drop oldest pending */
+        pb_il_entry *old = &g_il_ring[g_il_pending[g_il_pending_head]];
+        if (old->state == PB_IL_PENDING) {
+            old->state = PB_IL_DROPPED;
+            g_il_counts[old->kind].dropped++;
+            g_il_counts[old->kind].pending--;
+        }
+        g_il_pending_head = (g_il_pending_head + 1) % PB_IL_PENDING_MAX;
+        g_il_pending_count--;
+    }
+    int slot = g_il_ring_head;
+    g_il_ring_head = (g_il_ring_head + 1) % PB_IL_RING_SIZE;
+    if (g_il_ring_count < PB_IL_RING_SIZE) g_il_ring_count++;
+    pb_il_entry *e = &g_il_ring[slot];
+    /* Reuse of a still-pending slot is unreachable at these caps (256 > 64);
+     * kept as a safety net mirroring the web ring. */
+    if (e->state == PB_IL_PENDING) {
+        g_il_counts[e->kind].dropped++;
+        g_il_counts[e->kind].pending--;
+    }
+    e->kind = (uint8_t)kind;
+    e->state = PB_IL_PENDING;
+    e->entry_ns = entry_ns;
+    e->jni_done_ns = 0;
+    e->present_ns = 0;
+    g_il_counts[kind].recorded++;
+    g_il_counts[kind].pending++;
+    pthread_mutex_unlock(&g_il_lock);
+    return slot;
+}
+
+static void pb_il_record_done(int slot)
+{
+    if (slot < 0) return;
+    uint64_t done_ns = pb_mono_ns_now();
+    pthread_mutex_lock(&g_il_lock);
+    pb_il_entry *e = &g_il_ring[slot];
+    if (e->state == PB_IL_PENDING) {
+        e->jni_done_ns = done_ns;
+        g_il_pending[(g_il_pending_head + g_il_pending_count) % PB_IL_PENDING_MAX] = slot;
+        g_il_pending_count++;
+    }
+    pthread_mutex_unlock(&g_il_lock);
+}
+
+static void pb_il_sort(uint64_t *v, int n)
+{
+    for (int i = 1; i < n; i++) {
+        uint64_t x = v[i];
+        int j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+        v[j + 1] = x;
+    }
+}
+
+/* Sorted-ascending pick mirroring the web summariser; -1.000 when n == 0. */
+static double pb_il_stat_ms(const uint64_t *sorted, int n, double q)
+{
+    if (n <= 0) return -1.0;
+    int idx = (int)(q * n);
+    if (idx >= n) idx = n - 1;
+    return (double)sorted[idx] / 1e6;
+}
+
+void pb_input_latency_summary(void)
+{
+    if (!pb_il_enabled()) return;
+    static const char *names[PB_IL_KINDS] = { "motion", "key", "capture" };
+    struct { unsigned long recorded, resolved, dropped, expired, pending; } c[PB_IL_KINDS];
+    uint64_t jni_s[PB_IL_KINDS][PB_IL_RING_SIZE], pres_s[PB_IL_KINDS][PB_IL_RING_SIZE];
+    int jni_n[PB_IL_KINDS] = { 0 }, pres_n[PB_IL_KINDS] = { 0 };
+    int pending_total;
+    pthread_mutex_lock(&g_il_lock);
+    memcpy(c, g_il_counts, sizeof c);
+    pending_total = g_il_pending_count;
+    for (int i = 0; i < g_il_ring_count; i++) {
+        pb_il_entry *e = &g_il_ring[(g_il_ring_head - 1 - i + PB_IL_RING_SIZE) % PB_IL_RING_SIZE];
+        if (e->kind >= PB_IL_KINDS) continue;
+        if (e->jni_done_ns >= e->entry_ns && e->jni_done_ns > 0 &&
+            jni_n[e->kind] < PB_IL_RING_SIZE)
+            jni_s[e->kind][jni_n[e->kind]++] = e->jni_done_ns - e->entry_ns;
+        if (e->state == PB_IL_RESOLVED && e->present_ns >= e->entry_ns &&
+            pres_n[e->kind] < PB_IL_RING_SIZE)
+            pres_s[e->kind][pres_n[e->kind]++] = e->present_ns - e->entry_ns;
+    }
+    pthread_mutex_unlock(&g_il_lock);
+    unsigned long rec = 0, res = 0, drp = 0, exp = 0;
+    char kinds[3][256];
+    for (int k = 0; k < PB_IL_KINDS; k++) {
+        rec += c[k].recorded; res += c[k].resolved;
+        drp += c[k].dropped; exp += c[k].expired;
+        pb_il_sort(jni_s[k], jni_n[k]);
+        pb_il_sort(pres_s[k], pres_n[k]);
+        snprintf(kinds[k], sizeof kinds[k],
+                 "%s{rec=%lu res=%lu drop=%lu exp=%lu pend=%lu "
+                 "jni_n=%d jni_p50=%.3f jni_p95=%.3f jni_max=%.3f "
+                 "present_n=%d present_p50=%.3f present_p95=%.3f present_max=%.3f}",
+                 names[k], c[k].recorded, c[k].resolved, c[k].dropped,
+                 c[k].expired, c[k].pending, jni_n[k],
+                 pb_il_stat_ms(jni_s[k], jni_n[k], 0.5),
+                 pb_il_stat_ms(jni_s[k], jni_n[k], 0.95),
+                 jni_n[k] ? (double)jni_s[k][jni_n[k] - 1] / 1e6 : -1.0,
+                 pres_n[k],
+                 pb_il_stat_ms(pres_s[k], pres_n[k], 0.5),
+                 pb_il_stat_ms(pres_s[k], pres_n[k], 0.95),
+                 pres_n[k] ? (double)pres_s[k][pres_n[k] - 1] / 1e6 : -1.0);
+    }
+    pb_log("[input-latency] recorded=%lu resolved=%lu dropped=%lu expired=%lu pending=%d %s %s %s "
+           "(ms; jni=entry->jni_done over ring samples with jni_done set, "
+           "present=entry->present over resolved only; -1.000 = no samples; "
+           "present = first guest eglSwapBuffers after dispatch, not compositor vsync)\n",
+           rec, res, drp, exp, pending_total, kinds[0], kinds[1], kinds[2]);
+}
+
+/* Guest-swap settle (called from egl_shim.c w_eglSwapBuffers). */
+void pb_input_latency_on_present(void)
+{
+    uint64_t now_ns = pb_mono_ns_now();
+    int periodic = 0;
+    pthread_mutex_lock(&g_il_lock);
+    while (g_il_pending_count > 0) {
+        pb_il_entry *e = &g_il_ring[g_il_pending[g_il_pending_head]];
+        g_il_pending_head = (g_il_pending_head + 1) % PB_IL_PENDING_MAX;
+        g_il_pending_count--;
+        if (e->state != PB_IL_PENDING) continue;
+        g_il_counts[e->kind].pending--;
+        if (now_ns - e->entry_ns > PB_IL_STALE_NS) {
+            e->state = PB_IL_EXPIRED;
+            g_il_counts[e->kind].expired++;
+        } else {
+            e->state = PB_IL_RESOLVED;
+            e->present_ns = now_ns;
+            g_il_counts[e->kind].resolved++;
+        }
+    }
+    if (pb_il_enabled() && (++g_il_swaps % 600) == 0) periodic = 1;
+    pthread_mutex_unlock(&g_il_lock);
+    /* Gamepad poll rides the guest present hook so it runs in both windowed
+     * and headless modes (window.m present_tick never fires headless).
+     * Headless has no window timer either, so also drive the staged-contact
+     * present (move anchor / aim staging) from here; windowed keeps its
+     * one-stage-per-timer-tick cadence unchanged. */
+    pb_gamepad_poll();
+    {
+        static int headless_cache = -1;
+        if (headless_cache < 0) headless_cache = getenv("PB_HEADLESS") != NULL;
+        if (headless_cache) pb_input_capture_present();
+    }
+    if (periodic) pb_input_latency_summary();
+}
+
 
 void pb_input_attach(uint64_t game)
 {
@@ -126,6 +342,7 @@ void pb_input_attach(uint64_t game)
     pb_log("[input] touch=%p keydown=%p keyup=%p obj=%#llx (registered touch=%p)\n",
            g_touch_native, g_key_down_native, g_key_up_native,
            (unsigned long long)g_motion_obj, reg_touch);
+    pb_gamepad_init();
 }
 
 /* Called with g_input_lock: the event is copied by the native callback
@@ -133,12 +350,15 @@ void pb_input_attach(uint64_t game)
 static void pb_send_motion(int action, int count, const pb_input_contact *contacts)
 {
     if (!g_touch_native || !g_game_handle) return;
+    int il_slot = pb_il_record_start(g_capture ? PB_IL_CAPTURE : PB_IL_MOTION,
+                                     pb_mono_ns_now());
     long long now = pb_mono_ms_now();
     if (action == TOUCH_DOWN || g_motion_down_ms == 0) g_motion_down_ms = now;
     pb_jni_set_motion(action, count, contacts, now, g_motion_down_ms);
     int r = ((int (*)(void *, void *, uint64_t, uint64_t))g_touch_native)(
                 pb_jni_env(), (void *)(uintptr_t)0x60200010,
                 g_game_handle, g_motion_obj);
+    pb_il_record_done(il_slot);
     if (getenv("PB_INPUT_LOG")) {
         int index = action >> 8;
         const pb_input_contact *point = &contacts[index];
@@ -167,7 +387,9 @@ void pb_input_key(int action, int code)
 {
     void *fn = action == 0 ? g_key_down_native : g_key_up_native;
     if (!fn || !g_game_handle) return;
+    uint64_t il_entry_ns = pb_mono_ns_now();
     pthread_mutex_lock(&g_input_lock);
+    int il_slot = pb_il_record_start(PB_IL_KEY, il_entry_ns);
     long long now = pb_mono_ms_now();
     long long down_ms = now;
     if ((unsigned)code < sizeof g_key_down_ms / sizeof g_key_down_ms[0]) {
@@ -179,6 +401,7 @@ void pb_input_key(int action, int code)
     int r = ((int (*)(void *, void *, uint64_t, uint64_t))fn)(
                 pb_jni_env(), (void *)(uintptr_t)0x60200010,
                 g_game_handle, g_key_obj);
+    pb_il_record_done(il_slot);
     if (getenv("PB_INPUT_LOG"))
         pb_log("[input] key action=%d code=%d -> %d\n", action, code, r);
     pthread_mutex_unlock(&g_input_lock);
@@ -242,6 +465,8 @@ void pb_input_release_all(void)
     memset(g_movement_keys, 0, sizeof g_movement_keys);
     g_move_pending = 0;
     g_aim_stage = AIM_IDLE;
+    g_aim_owners = 0;
+    g_fire_owners = 0;
     g_capture = 0;
     pthread_mutex_unlock(&g_input_lock);
 }
@@ -253,6 +478,20 @@ static void pb_update_movement(void)
     int up = g_movement_keys[KEY_W] || g_movement_keys[KEY_UP];
     int down = g_movement_keys[KEY_S] || g_movement_keys[KEY_DOWN];
     int index = pb_contact_index(MOVE_CONTACT);
+    if (g_pad_stick_active) {
+        /* A deflected analog stick owns the move contact (web setStick):
+         * same anchor-first staging (DOWN at centre, MOVE next present)
+         * and the measured radii x=189 / y=207. Keys stay remembered and
+         * take over when the stick centres, exactly as on web. */
+        if (index < 0) {
+            pb_contact_down(MOVE_CONTACT, move_x, move_y);
+            g_move_pending = 1;
+        } else if (!g_move_pending) {
+            pb_contact_move(index, round(move_x + g_pad_stick_x * 189),
+                            round(move_y - g_pad_stick_y * 207));
+        }
+        return;
+    }
     if (!(left || right || up || down)) {
         if (index >= 0) pb_contact_up(index);
         g_move_pending = 0;
@@ -294,20 +533,37 @@ void pb_input_capture_release_keys(void)
     pthread_mutex_unlock(&g_input_lock);
 }
 
+/* Caller holds g_input_lock. The aim contact opens when the first owner
+ * arrives and closes only when the last owner releases, so the mouse and
+ * either pad source (right stick / LT) can overlap without fighting. */
+static void pb_aim_add_owner(unsigned owner)
+{
+    unsigned was = g_aim_owners;
+    g_aim_owners |= owner;
+    if (!was && g_aim_stage == AIM_IDLE) {
+        g_aim_x = aim_x;
+        g_aim_y = aim_y;
+        pb_contact_down(AIM_CONTACT, aim_x, aim_y);
+        g_aim_stage = AIM_INITIAL;
+    }
+}
+
+static void pb_aim_remove_owner(unsigned owner)
+{
+    g_aim_owners &= ~owner;
+    if (!g_aim_owners) {
+        int index = pb_contact_index(AIM_CONTACT);
+        if (index >= 0) pb_contact_up(index);
+        g_aim_stage = AIM_IDLE;
+    }
+}
+
 void pb_input_capture_aim_button(int down)
 {
     pthread_mutex_lock(&g_input_lock);
     if (g_capture) {
-        if (down && g_aim_stage == AIM_IDLE) {
-            g_aim_x = aim_x;
-            g_aim_y = aim_y;
-            pb_contact_down(AIM_CONTACT, aim_x, aim_y);
-            g_aim_stage = AIM_INITIAL;
-        } else if (!down) {
-            int index = pb_contact_index(AIM_CONTACT);
-            if (index >= 0) pb_contact_up(index);
-            g_aim_stage = AIM_IDLE;
-        }
+        if (down) pb_aim_add_owner(PB_AIM_OWNER_MOUSE);
+        else pb_aim_remove_owner(PB_AIM_OWNER_MOUSE);
     }
     pthread_mutex_unlock(&g_input_lock);
 }
@@ -334,17 +590,94 @@ void pb_input_capture_aim(double dx, double dy)
     pthread_mutex_unlock(&g_input_lock);
 }
 
-void pb_input_capture_fire(int down)
+/* Caller holds g_input_lock. Fire opens when the first owner presses and
+ * closes only when the last owner releases (web fireOwners set). */
+static void pb_fire_set_owner(unsigned owner, int down)
 {
-    pthread_mutex_lock(&g_input_lock);
-    if (g_capture) {
-        if (down) {
-            pb_contact_down(FIRE_CONTACT, fire_x, fire_y);
-        } else {
+    if (down) {
+        unsigned was = g_fire_owners;
+        g_fire_owners |= owner;
+        if (!was) pb_contact_down(FIRE_CONTACT, fire_x, fire_y);
+    } else {
+        g_fire_owners &= ~owner;
+        if (!g_fire_owners) {
             int index = pb_contact_index(FIRE_CONTACT);
             if (index >= 0) pb_contact_up(index);
         }
     }
+}
+
+void pb_input_capture_fire(int down)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture) pb_fire_set_owner(PB_FIRE_OWNER_MOUSE, down);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+/* ---- pad-owned capture entry points (gamepad_macos.m) ---------------------
+ * These intentionally do NOT require g_capture: a physical or synthetic pad
+ * drives the virtual contacts directly, without forcing the mouse-cursor
+ * lock that window.m owns. Keyboard keys remain gated on g_capture. */
+void pb_gamepad_set_stick(double x, double y)
+{
+    if (!isfinite(x)) x = 0;
+    if (!isfinite(y)) y = 0;
+    double len = hypot(x, y);
+    if (len > 1) { x /= len; y /= len; }
+    pthread_mutex_lock(&g_input_lock);
+    g_pad_stick_x = (float)x;
+    g_pad_stick_y = (float)y;
+    g_pad_stick_active = (x != 0 || y != 0);
+    pb_update_movement();
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_gamepad_aim_axis(double dx, double dy)
+{
+    if (!isfinite(dx)) dx = 0;
+    if (!isfinite(dy)) dy = 0;
+    if (!dx && !dy) return;
+    pthread_mutex_lock(&g_input_lock);
+    pb_aim_add_owner(PB_AIM_OWNER_PAD_AXIS);
+    if (g_aim_stage != AIM_IDLE) {
+        g_aim_x += dx;
+        g_aim_y += dy;
+        if (g_aim_stage == AIM_TRACK) pb_update_aim_target();
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_gamepad_aim_axis_end(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    pb_aim_remove_owner(PB_AIM_OWNER_PAD_AXIS);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_gamepad_set_aim_button(int down)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (down) pb_aim_add_owner(PB_AIM_OWNER_PAD_BUTTON);
+    else pb_aim_remove_owner(PB_AIM_OWNER_PAD_BUTTON);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_gamepad_set_fire(int down)
+{
+    pthread_mutex_lock(&g_input_lock);
+    pb_fire_set_owner(PB_FIRE_OWNER_PAD, down);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_gamepad_release_all(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    g_pad_stick_x = 0;
+    g_pad_stick_y = 0;
+    g_pad_stick_active = 0;
+    pb_update_movement();  /* hands the contact back to held keys, if any */
+    pb_aim_remove_owner(PB_AIM_OWNER_PAD_AXIS | PB_AIM_OWNER_PAD_BUTTON);
+    pb_fire_set_owner(PB_FIRE_OWNER_PAD, 0);
     pthread_mutex_unlock(&g_input_lock);
 }
 
@@ -369,7 +702,7 @@ static void pb_present_aim(void)
 void pb_input_capture_present(void)
 {
     pthread_mutex_lock(&g_input_lock);
-    if (g_capture) {
+    if (g_capture || g_pad_stick_active || g_aim_owners) {
         if (g_move_pending) {
             g_move_pending = 0;
             pb_update_movement();
@@ -708,6 +1041,16 @@ static void pb_save_state_flush(void *env, uint64_t game)
  * debugging.  Returns code only on the opt-out path. */
 static int pb_graceful_exit(int code)
 {
+    pb_input_latency_summary();   /* I1: no-op unless PB_INPUT_LATENCY=1 */
+    /* _exit() below skips atexit(player_wav_atexit), so shut the audio
+     * sink down explicitly here -- on the main thread, after the frame
+     * loop has returned (signal handlers only set g_term_sig) -- to
+     * finalise/flush the WAV header and print the [sl] audio: summary.
+     * Idempotent: the PB_EXIT_ATEXIT=1 path's later atexit run no-ops.
+     * Without this the WAV kept RIFF/data sizes of 0 (Python wave rejects
+     * it as "not a WAVE file") and the contract line never printed. */
+    pb_opensl_audio_shutdown();
+    pb_music_shutdown();          /* stop AVAudioPlayer + log final music state once */
     const char *atexit_env = getenv("PB_EXIT_ATEXIT");
     if (atexit_env && strcmp(atexit_env, "1") == 0) {
         pb_log("[exit] PB_EXIT_ATEXIT=1: returning %d from main (guest __cxa_atexit dtors will run)\n",

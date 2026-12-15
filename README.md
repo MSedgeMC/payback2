@@ -7,7 +7,8 @@ An ongoing compatibility port of *Payback 2: The Battle Sandbox* from its origin
 - **Native macOS:** the ARM64 engine boots and is playable through the ANGLE/Metal graphics path. Launch with `./play_native.sh` on Apple Silicon.
 - **Browser:** the ahead-of-time translated WebAssembly build boots and is playable in desktop Chrome using WebGL2. The static launcher is `web/translated/`.
 - **Automated baseline:** `cd web && npm test` runs syntax, unit, and loader tests. The latest recorded baseline is 195 passing assertions/checks; rerun it before relying on that number.
-- **Known important gaps:** browser in-match music is silent; real Android hardware and iOS Safari/WebKit have not been validated; match entry can stall presentation under throttling; native save round trip (`N2.4`) and Android-vs-port save-byte comparison remain open (browser settings/customisation saves flush on `visibilitychange` via `onSaveInstanceStateNative`). See [the porting roadmap](docs/PORTING_ROADMAP.md) for the authoritative goal and remaining gates.
+- **Known important gaps:** browser in-match music is `PASS (SCOPED)` (`W1.3`, incl. Wave-14 live continuity and Android 0.2 playlist volume); native audio/save are `PASS (SCOPED)` (`N2.3`/`N2.4`).
+- **Still open:** match-entry stall of 1.2–1.4s (`F1`), visual acceptance `BLOCKED` (`W1.7`), real Android/iOS hardware validation, and live multiplayer (scoped out, `R4.3`). See the [PLAN.md](PLAN.md) audit table and [the porting roadmap](docs/PORTING_ROADMAP.md).
 
 Status is evidence-based, not a percentage guess. A feature is complete only when its acceptance criteria and repeatable verification are recorded.
 
@@ -20,6 +21,37 @@ Status is evidence-based, not a percentage guess. A feature is complete only whe
 5. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current system map.
 6. Read [docs/PORTING_ROADMAP.md](docs/PORTING_ROADMAP.md) for the definition of 100%.
 7. Read [docs/TESTING.md](docs/TESTING.md) for commands and evidence requirements.
+
+## Prerequisites
+
+- Python 3 with `pip install -r requirements.txt` (Capstone, pyelftools).
+- Node with WebAssembly JSPI support; `cd web && npm ci`.
+- Apple Silicon + Xcode toolchain for the native track.
+- Google Chrome (desktop) for the browser track.
+
+See [the agent playbook §2](docs/AGENT_PLAYBOOK.md) and [Testing](docs/TESTING.md) for the full clean-clone procedure.
+
+## Proprietary inputs required before first run
+
+A fresh clone cannot run until the proprietary inputs are placed: the engine `web/engine/libpayback2.so` (from the original APK `lib/arm64-v8a/libpayback2.so`, expected SHA-256 `400228b627c15ce24bd04b7fd77d391ede3b25147ac3d2df2e313ee27466b7fd`) and `web/assets/` (from the APK `assets/`). Both are gitignored; details in [the agent playbook §3](docs/AGENT_PLAYBOOK.md).
+
+## Supported / unsupported targets
+
+| Target | Status |
+|---|---|
+| Native macOS (Apple Silicon) | Playable, `PASS (SCOPED)` |
+| Web desktop (Chrome, WebGL2 + JSPI) | Playable, `PASS (SCOPED)` |
+| Android Chrome (real hardware) | NOT validated |
+| iOS Safari/WebKit (real hardware) | NOT validated |
+| Live multiplayer (Photon) | Scoped out (`R4.3`); not implemented |
+
+Full matrix and evidence pointers: [porting roadmap](docs/PORTING_ROADMAP.md).
+
+## Known limitations
+
+- Match-entry stall of 1.2–1.4s remains open (`F1`); visual acceptance is `BLOCKED` on approved references (`W1.7`).
+- Mobile hardware is unvalidated; emulation/synthetic results do not close those gates.
+- Browser serving is loopback-only for local runs (see [Testing](docs/TESTING.md)).
 
 ## Run the ports
 

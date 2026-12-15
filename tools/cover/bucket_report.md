@@ -268,7 +268,7 @@ loader HAS a branch for a format this build's assets never ask for.
 CEILING ON WHAT CONTENT SWEEPING ALONE CAN STILL BUY:
     HOT total                          26 fn / 41,360
       minus 0x1db0ec (Android cloud)    1 fn / 16,494
-    => reachable remainder             24 fn / 24,866 insns
+    => reachable remainder             25 fn / 24,866 insns
     = 3.7% of the 675,875 translated instructions
 So the honest remaining upside from driving content is ~3.7 points. Everything larger is behind a
 subsystem the port does not implement (81 CHAIN fn / 97,863 insns = 14.5 points), or platform-gated.
@@ -354,3 +354,39 @@ W1.5 STATUS: the one outstanding hypothesis measurement is now resolved (falsifi
 correct save chain already proven under W1.2). Every never-executed function >=500 insns carries
 a named, evidenced bucket. W1.6 remains open: the 25 HOT functions did not fire under Node
 boot + match entry + saveState, nor in the 823-function Chrome baseline session.
+
+## Wave-13 reconciliation (count fix + Waves 8-12 reclassifications; no status change)
+
+The D9g line above ("=> reachable remainder 24 fn / 24,866 insns", flagged stale in
+Wave-11 §4) is corrected to **25 fn / 24,866 insns**: HOT = 26 fn / 41,360 insns minus the
+Android-cloud function 0x1db0ec (1 fn / 16,494 insns) = 25 fn / 24,866 insns. This matches the
+per-group enumeration in W1_5_W1_6_COVERAGE_TRIAGE.md exactly (loader-registration 9/10,070 +
+crunch-format variants 4/2,753 + bit-writers 4/5,243 + deeper-block helpers 8/6,800 =
+25 fn / 24,866 insns; arithmetic verified by summation of the enumerated per-function counts).
+This file is not the authoritative status source: W1.6 remains `IN PROGRESS` per PLAN.md /
+GOAL.md / PORTING_ROADMAP.md, unchanged by this correction.
+
+Subsequent wave reclassifications of members of the 25 (historical population above is
+unchanged; these notes record the later evidence, Waves 8-12):
+
+* **Group B crunch-format variants** (0xf7094 815, 0xf3d2c 783, 0xf4f8c 589, 0xf5ef0 566;
+  4 fn / 2,753 insns): at triage (2026-12-10) classified format-gated, with "provably
+  unreachable" explicitly not claimed pending an asset audit. Later evidence (Wave 8 §1-§2;
+  PLAN.md W1.6 row; GOAL.md §2): full census of all 291 shipped TCMA type-4 Crunch records -
+  ALL format 10, `BE16@+0x37==0` for 291/291; the variants above (fmt 2-6 / 7-8 / 12 /
+  secondary-stream gated `+0x37!=0 && fmt not in {12,14}`) are unreachable in the shipped
+  build, and the sole reachable decoder 0xf67c8 is covered. Group B + `cov_187920` are
+  reclassified unreachable-by-design (effectively-unreachable bucket).
+* **`cov_187920`** (0x187920, 698 insns, Group A loader-registration): unreachable-by-design
+  via the `[0x1563d28]` bootstrap paradox (Wave 8 §1-§2): the field at [0x1a26304] stabilises
+  at 1 while [0x1563d28] stays 0, the sole `=1` setter (sync-in 0x1cd4e0) requires field>=2,
+  and no save byte feeds the field; doubly blocked (needs `ab14!=0 AND 3d28!=0`). Confirmed
+  with a genuine Android save (GOAL.md §2). `cov_187920` remains counted in the historical
+  25 fn / 24,866 population above.
+* **A-leftover `cov_193360` / `cov_193f90`** (780 / 1,219 insns, Group A): timing-closed on
+  the tested boot routes (Wave 10 §2): pointer [0x1566420] becomes non-null (0x386338) at boot
+  t~=3.9s while the driver (`cov_173c60`) never runs during the ptr==0 window (14 samples /
+  685ms + first-ready corroboration; first driver entry t~=8.5s), so the ab79/ab7a setters
+  never fire and both counters stay 0. Wave-11 §4 carries them as "timing-closed; formal
+  reclassification pending" - that pending status is preserved here; this file does not
+  formally reclassify them.

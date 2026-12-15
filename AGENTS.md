@@ -20,7 +20,7 @@ Port the original Payback 2 Android ARM64 engine to the declared macOS and brows
 - Preserve ABI details exactly: calling convention, register/stack state, memory layout, ownership, alignment, error behaviour, and thread semantics.
 - Do not assume that a host API is equivalent to Android merely because its name looks similar. Verify the guest's actual use and compare against the original runtime where possible.
 - Keep native and browser implementations aligned where they represent the same guest contract. Keep platform-specific adapters at the host boundary.
-- For browser work (opening pages, clicking/filling, screenshots, console/network inspection), use OpenCode's built-in (in-app) browser in preference to launching external Chrome/Chromium instances or driving the user's real desktop browser. Load the `browser` skill before the first browser tool call in a session. Fall back to the repo's headless harness (`tools/cover/launch.mjs`) only when a reproducible scripted measurement needs programmatic counters/timing, and say so in the report.
+- For browser work (opening pages, clicking/filling, screenshots, console/network inspection), use OpenCode's built-in (in-app) browser — not external Chrome/Chromium, the user's real desktop browser, or the repo's headless harness. Load the `browser` skill before the first browser tool call in a session. The ONLY exception is a reproducible scripted measurement that needs programmatic counters/timing the built-in browser cannot report (headless `tools/cover/launch.mjs`): it is not a default probe path, and the report must explicitly justify why the built-in browser cannot supply the measurement and disclose the headless fallback. Default browser tasks — including plumbing/visual checks and any task that can be driven and read back in the built-in browser — never fall back.
 - Avoid broad refactors during a focused compatibility fix. Do not overwrite or revert unrelated work.
 - Generated coverage reports and probe logs are evidence, not specifications. Reproduce measurements before relying on them.
 - Do not claim a feature is complete from a boot, mock, unit test, synthetic controller, emulated device, or static analysis alone when real runtime behaviour is required.
@@ -69,6 +69,25 @@ multi-step tracing. Use OpenCode V2 subagents for those, with free models by
 default. The measured provider/model inventory is in
 [`docs/verification/MODEL_FREE_INVENTORY.md`](docs/verification/MODEL_FREE_INVENTORY.md);
 re-check availability with `opencode models` and `/models` before relying on an ID.
+
+### Orchestration rule (user requirement, 2026-12-15)
+
+- Subagents shall be heavily used. The main/parent model should just
+  orchestrate: it owns the hypothesis, scope, acceptance criteria, disjoint
+  task splitting, and final verification, and delegates investigation,
+  implementation, and testing to subagents instead of doing the bulk of the
+  work inline. Fan out independent tasks in parallel; do the work directly
+  only for trivial lookups or a one-line edit.
+- Muse Ember 1.1 Free from OpenCode shall be used as the subagent model:
+  `opencode/muse-ember-1.1-free` (verify the exact ID/variant with
+  `opencode models` or the models tool before relying on it). If it is
+  unavailable or rate-limited, say so and use the next approved free route in
+  the provider ranking below — never silently fall back to a paid model or
+  to AgentRouter.
+- Give each child a narrow brief and disjoint file ownership; never let two
+  children edit the same files concurrently. Require file:line citations and
+  test commands plus exit codes, then inspect the diff and rerun the
+  relevant gates before handoff (see the delegation workflow below).
 
 ### Which subagent is most useful
 

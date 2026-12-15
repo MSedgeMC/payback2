@@ -16,7 +16,10 @@
  *   5. A rejected play() (autoplay policy) warns and retries on gesture().
  *   6. The guest playlist list is [stop, all songs, "Payback music"]; selecting
  *      index 2 in the settings cell and running the guest music updater
- *      (f_ee3f8) maps to Java track 0 and plays the bundled file.
+ *      (f_ee3f8) maps to Java track 0 and plays the bundled file at volume
+ *      0.2 (PaybackActivity.java:2068-2077: -2 -> 1.0, playlists >= 0 -> 0.2).
+ *      Live -2 <-> 0 switching and a background-paused switch update
+ *      el.volume without rewinding or extra play() calls.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -27,6 +30,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { fetchAssetsFromManifest } from "./asset_vfs.mjs";
 import { createSceneRuntime } from "./scene_runtime.mjs";
 import { K_ID } from "./jni_env_shim.mjs";
+import {
+  MUSIC_TRACK_BUNDLED, MUSIC_TRACK_HOST_PLAYLIST,
+  MUSIC_VOLUME_BUNDLED, MUSIC_VOLUME_PLAYLIST, volumeForTrack,
+} from "./music_bridge.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -351,8 +358,74 @@ assert.equal(el.playCalls, playsBeforePlaylist + 1,
   "guest n=2 selects Java track 0 and calls play()");
 assert.equal(el.paused, false, "playlist selection plays the bundled file");
 assert.equal(el.loop, true, "playlist selection keeps looping");
-assert.equal(el.volume, 1, "playlist selection keeps volume 1.0");
-pass('guest playlist n=2 -> track 0 plays "Payback music"');
+assert.equal(el.volume, 0.2,
+  "playlist selection volume is 0.2 (PaybackActivity.java:2068-2077)");
+assert.equal(music.telemetry().volume, 0.2, "telemetry volume for track 0");
+assert.equal(music.telemetry().targetVolume, 0.2, "telemetry targetVolume for track 0");
+pass('guest playlist n=2 -> track 0 plays "Payback music" at volume 0.2');
+
+// 6b. Per-track Java volumes (PaybackActivity.java:2068-2077).
+assert.equal(MUSIC_VOLUME_BUNDLED, 1.0, "bundled volume constant is 1.0");
+assert.equal(MUSIC_VOLUME_PLAYLIST, 0.2, "playlist volume constant is 0.2");
+assert.equal(volumeForTrack(MUSIC_TRACK_BUNDLED), 1.0, "volumeForTrack(-2) is 1.0");
+assert.equal(volumeForTrack(MUSIC_TRACK_HOST_PLAYLIST), 0.2, "volumeForTrack(0) is 0.2");
+assert.equal(volumeForTrack(3), 0.2, "volumeForTrack(>=0) is 0.2");
+assert.equal(el.loop, true, "playlist selection keeps looping");
+pass("volumeForTrack: -2 -> 1.0, playlist >=0 (incl. host 0) -> 0.2");
+
+// 6c. Live -2 -> 0 -> -2 switching updates volume only: no rewind, no play().
+{
+  el.currentTime = 42.5;
+  const playsBeforeSwitch = el.playCalls;
+  callStart(-2);
+  await tick();
+  assert.equal(el.volume, 1.0, "live switch -2 sets volume 1.0");
+  assert.equal(music.telemetry().targetVolume, 1.0, "telemetry targetVolume for -2");
+  assert.equal(el.playCalls, playsBeforeSwitch, "live switch to -2 calls no extra play()");
+  assert.equal(el.currentTime, 42.5, "live switch to -2 does not rewind currentTime");
+  assert.equal(el.paused, false, "live switch to -2 keeps playing");
+  assert.equal(music.telemetry().track, -2, "telemetry track after switch to -2");
+  callStart(0);
+  await tick();
+  assert.equal(el.volume, 0.2, "live switch 0 sets volume 0.2");
+  assert.equal(music.telemetry().targetVolume, 0.2, "telemetry targetVolume after switch to 0");
+  assert.equal(el.playCalls, playsBeforeSwitch, "live switch to 0 calls no extra play()");
+  assert.equal(el.currentTime, 42.5, "live switch to 0 does not rewind currentTime");
+  assert.equal(el.paused, false, "live switch to 0 keeps playing");
+  callStart(-2);
+  await tick();
+  assert.equal(el.volume, 1.0, "live switch back to -2 sets volume 1.0");
+  assert.equal(el.playCalls, playsBeforeSwitch, "live switch back to -2 calls no extra play()");
+  assert.equal(el.currentTime, 42.5, "live switch back to -2 does not rewind currentTime");
+  pass("live -2 -> 0 -> -2 updates el.volume without rewind or extra play()");
+}
+
+// 6d. Background-paused switch: startMusic(-2) -> pause -> startMusic(0) ->
+//     resume plays at the new track's volume (0.2), still no rewind.
+{
+  assert.equal(music.telemetry().track, -2, "track is -2 before background switch");
+  assert.equal(el.volume, 1.0, "volume is 1.0 before background switch");
+  const bgPause = music.pauseForBackground();
+  assert.equal(bgPause.wasPlaying, true, "pauseForBackground remembers playing");
+  assert.equal(el.paused, true, "background pause pauses the element");
+  const playsBeforeBgSwitch = el.playCalls;
+  callStart(0);
+  await tick();
+  assert.equal(el.volume, 0.2, "background switch to 0 sets volume 0.2 immediately");
+  assert.equal(el.playCalls, playsBeforeBgSwitch, "background switch calls no play() yet");
+  assert.equal(el.currentTime, 42.5, "background switch does not rewind");
+  assert.equal(el.paused, true, "background switch stays paused while hidden");
+  const resumed = music.resumeFromBackground();
+  assert.equal(resumed.resumed, true, "resume plays the deferred track switch");
+  await tick();
+  assert.equal(el.volume, 0.2, "resume after background switch plays at volume 0.2");
+  assert.equal(music.telemetry().targetVolume, 0.2, "telemetry targetVolume after resume");
+  assert.equal(music.telemetry().track, 0, "telemetry track after background switch");
+  assert.equal(el.paused, false, "music playing again after resume");
+  assert.equal(el.playCalls, playsBeforeBgSwitch + 1, "resume calls play() exactly once");
+  assert.equal(el.currentTime, 42.5, "resume after background switch does not rewind");
+  pass("background-paused -2 -> 0 switch resumes at volume 0.2");
+}
 
 // 7. Telemetry exposes the bridge.
 runtime.refreshAudio();

@@ -106,6 +106,42 @@ const clearPbvfs = (page) =>
 const saveStates = (page) =>
   page.evaluate(() => window.__PB_STATIC?.runtime?.stats?.saveStates || 0);
 
+// BOOT OK is not write quiescence: the guest rewrites the same files after
+// first present, so require stable key/value contents with advancing presents.
+async function waitGuestWriteQuiescence(page, label, timeoutMs = 15000) {
+  const t0 = Date.now();
+  let previous = null;
+  let last = null;
+  let stableSamples = 0;
+  while (Date.now() - t0 < timeoutMs) {
+    last = await page.evaluate(() => ({
+      entries: Object.keys(localStorage).filter((k) => k.startsWith("pbvfs:")).sort()
+        .map((k) => [k, localStorage.getItem(k)]),
+      saveStates: window.__PB_STATIC?.runtime?.stats?.saveStates || 0,
+      presents: window.__PB_STATIC?.runtime?.stats?.presents || 0,
+    }));
+    if (previous &&
+        JSON.stringify(last.entries) === JSON.stringify(previous.entries) &&
+        last.saveStates === previous.saveStates &&
+        last.presents > previous.presents) {
+      stableSamples++;
+      if (stableSamples >= 2) return Date.now() - t0;
+    } else {
+      stableSamples = 0;
+    }
+    previous = last;
+    await sleep(500);
+  }
+  const summarize = (sample) => sample && {
+    files: sample.entries.map(([key, value]) => [key, value?.length ?? null]),
+    saveStates: sample.saveStates,
+    presents: sample.presents,
+  };
+  throw new Error(label + " guest-write quiescence timeout after " + timeoutMs +
+    " ms; last=" + JSON.stringify(summarize(last)) +
+    " previous=" + JSON.stringify(summarize(previous)) + " stableSamples=" + stableSamples);
+}
+
 async function pollForKeys(page, timeoutMs) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
@@ -156,6 +192,7 @@ try {
   note("boot1 ms=" + await waitBoot(page, "boot1"));
 
   // --- Gate 1: pagehide cannot complete synchronously; completes with turns.
+  await waitGuestWriteQuiescence(page, "gate1");
   await clearPbvfs(page);
   await sleep(800);
   if ((await pbvfsKeys(page)).length !== 0) throw new Error("pbvfs not empty after clear+settle");
@@ -185,6 +222,7 @@ try {
   }
 
   // --- Gate 2: debounced idle save persists while visible, no unload.
+  await waitGuestWriteQuiescence(page, "gate2");
   await clearPbvfs(page);
   await sleep(800);
   if ((await pbvfsKeys(page)).length !== 0) throw new Error("pbvfs not empty after clear+settle (gate2)");
@@ -207,6 +245,7 @@ try {
   // (host memory pressure from sibling sessions), the observation is
   // skipped with a note. The hard assertions are gates 1-2 above.
   try {
+    await waitGuestWriteQuiescence(page, "gate3");
     await clearPbvfs(page);
     await sleep(800);
     if ((await pbvfsKeys(page)).length !== 0) throw new Error("pbvfs not empty after clear+settle (gate3)");
